@@ -1,0 +1,457 @@
+import asyncio
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import hmac
+import json
+import os
+import re
+import threading
+import time
+from typing import Literal
+from urllib.parse import urlparse
+import uuid
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query as FastAPIQuery, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from compete_ai.db import Database
+from compete_ai.oxylabs_client import (
+    ALLOWED_DOMAINS,
+    ASIN_PATTERN,
+    GEO_PATTERN,
+    validate_asin,
+    validate_domain,
+)
+from compete_ai.services import (
+    RefreshCooldownError,
+    compute_market_metrics,
+    run_full_analysis,
+)
+
+load_dotenv()
+
+DomainLiteral = Literal[
+    "com",
+    "in",
+    "ae",
+    "co.uk",
+    "ca",
+    "de",
+    "fr",
+    "it",
+    "es",
+    "com.au",
+    "co.jp",
+]
+
+AMAZON_URL_HOST_RE = re.compile(
+    r"^(?:www\.|smile\.)?amazon\.(?:com|in|ae|co\.uk|ca|de|fr|it|es|com\.au|co\.jp)$",
+    re.IGNORECASE,
+)
+AMAZON_ASIN_IN_PATH_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+
+JOB_TTL_SECONDS = 900
+MAX_JOBS_IN_MEMORY = 100
+MAX_CONCURRENT_JOBS = 3
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "5"))
+RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "25"))
+
+
+def extract_asin_input(raw_value: str) -> tuple[str, str | None]:
+    """Accept a 10-char ASIN or an official Amazon product URL; reject other URLs."""
+    text = (raw_value or "").strip()
+    if not text:
+        raise ValueError("ASIN or Amazon product URL is required.")
+
+    if text.lower().startswith(("http://", "https://")) or "/" in text or "." in text:
+        candidate_url = text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
+        parsed = urlparse(candidate_url)
+        host = (parsed.hostname or "").lower()
+        if not AMAZON_URL_HOST_RE.match(host):
+            raise ValueError("Only official Amazon product URLs or 10-character ASINs are allowed.")
+        match = AMAZON_ASIN_IN_PATH_RE.search(parsed.path)
+        if not match:
+            raise ValueError("Could not extract a valid 10-character ASIN from that Amazon URL.")
+        extracted_domain = host.split("amazon.", 1)[1]
+        return match.group(1).upper(), extracted_domain
+
+    return validate_asin(text), None
+
+
+class AnalyzeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asin: str = Field(min_length=10, max_length=500)
+    domain: DomainLiteral = "com"
+    geo_location: str = Field(default="", max_length=12)
+    max_competitors: int = Field(default=5, ge=1, le=8)
+    force_refresh: bool = False
+
+    @field_validator("asin")
+    @classmethod
+    def _validate_asin_field(cls, value: str) -> str:
+        asin, _ = extract_asin_input(value)
+        return asin
+
+    @field_validator("geo_location")
+    @classmethod
+    def _validate_geo_field(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if cleaned and not GEO_PATTERN.match(cleaned):
+            raise ValueError("Invalid Zip/Postal Code format.")
+        return cleaned
+
+
+@dataclass
+class JobState:
+    job_id: str
+    key: tuple[str, str, str]
+    status: str = "queued"
+    step: str = "queued"
+    message: str = "Queued for scraping..."
+    progress: float = 0.0
+    result: dict | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    events: list[dict] = field(default_factory=list)
+
+
+class JobManager:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._jobs: dict[str, JobState] = {}
+        self._inflight_by_key: dict[tuple[str, str, str], str] = {}
+        self._executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS)
+
+    def _prune_locked(self) -> None:
+        now = time.time()
+        expired = [
+            jid
+            for jid, j in self._jobs.items()
+            if j.status in ("completed", "failed") and (now - j.updated_at) > JOB_TTL_SECONDS
+        ]
+        for jid in expired:
+            self._jobs.pop(jid, None)
+
+        if len(self._jobs) > MAX_JOBS_IN_MEMORY:
+            finished = sorted(
+                (j for j in self._jobs.values() if j.status in ("completed", "failed")),
+                key=lambda item: item.updated_at,
+            )
+            for j in finished[: len(self._jobs) - MAX_JOBS_IN_MEMORY]:
+                self._jobs.pop(j.job_id, None)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.status in ("queued", "running"))
+
+    def get_job(self, job_id: str) -> JobState | None:
+        with self._lock:
+            self._prune_locked()
+            return self._jobs.get(job_id)
+
+    def submit_or_reuse(
+        self,
+        req: AnalyzeRequest,
+        db_path: str,
+    ) -> tuple[JobState, bool]:
+        key = (req.asin, req.domain, req.geo_location)
+        with self._lock:
+            self._prune_locked()
+            existing_id = self._inflight_by_key.get(key)
+            if existing_id and existing_id in self._jobs:
+                existing = self._jobs[existing_id]
+                if existing.status in ("queued", "running"):
+                    return existing, True
+
+            if self.active_count() >= MAX_CONCURRENT_JOBS:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many concurrent scraping jobs running. Please try again in a moment.",
+                )
+
+            job_id = uuid.uuid4().hex
+            job = JobState(job_id=job_id, key=key)
+            job.events.append({"step": "queued", "message": job.message, "progress": 0.0})
+            self._jobs[job_id] = job
+            self._inflight_by_key[key] = job_id
+
+        self._executor.submit(self._run_job, job_id, req, db_path)
+        return job, False
+
+    def _run_job(self, job_id: str, req: AnalyzeRequest, db_path: str) -> None:
+        def on_progress(step: str, message: str, progress: float) -> None:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if not job:
+                    return
+                job.status = "running"
+                job.step = step
+                job.message = message
+                job.progress = progress
+                job.updated_at = time.time()
+                job.events.append({"step": step, "message": message, "progress": progress})
+
+        try:
+            on_progress("scraping_product", f"Starting analysis for {req.asin}...", 0.05)
+            db = Database(db_path=db_path)
+            result = run_full_analysis(
+                asin=req.asin,
+                domain=req.domain,
+                geo_location=req.geo_location,
+                max_competitors=req.max_competitors,
+                force_refresh=req.force_refresh,
+                db=db,
+                on_progress=on_progress,
+            )
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job:
+                    job.status = "completed"
+                    job.step = "completed"
+                    job.progress = 1.0
+                    job.message = "Analysis complete."
+                    job.result = result
+                    job.updated_at = time.time()
+                    job.events.append({"step": "completed", "message": "Analysis complete.", "progress": 1.0})
+        except RefreshCooldownError as exc:
+            self._fail_job(job_id, str(exc))
+        except ValueError as exc:
+            self._fail_job(job_id, str(exc))
+        except Exception as exc:
+            msg = str(exc)
+            if "401" in msg or "Unauthorized" in msg or "API_KEY_INVALID" in msg:
+                safe_msg = "API authentication failed (401). Check OXYLABS_API_KEY and GEMINI_API_KEY in .env."
+            elif "402" in msg or "Quota" in msg or "RESOURCE_EXHAUSTED" in msg or "429" in msg:
+                safe_msg = "Upstream API quota or rate limit exceeded. Please wait or check your Oxylabs/Gemini balance."
+            elif "NOT_FOUND" in msg or "404" in msg:
+                safe_msg = "Requested resource or Gemini model was not found (404). Check GEMINI_MODEL or ASIN/domain."
+            else:
+                safe_msg = "Failed to complete scraping or AI analysis. Please try again."
+            self._fail_job(job_id, safe_msg)
+        finally:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job and self._inflight_by_key.get(job.key) == job_id:
+                    self._inflight_by_key.pop(job.key, None)
+
+    def _fail_job(self, job_id: str, message: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            job.status = "failed"
+            job.step = "failed"
+            job.error = message
+            job.message = message
+            job.updated_at = time.time()
+            job.events.append({"step": "failed", "message": message, "progress": job.progress})
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self, per_minute: int = 5, per_hour: int = 25):
+        self.per_minute = per_minute
+        self.per_hour = per_hour
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str) -> None:
+        now = time.time()
+        with self._lock:
+            q = self._hits[key]
+            while q and (now - q[0]) > 3600:
+                q.popleft()
+            minute_hits = sum(1 for t in q if (now - t) <= 60)
+            if minute_hits >= self.per_minute or len(q) >= self.per_hour:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded for live scrapes. Please wait before starting another analysis.",
+                )
+            q.append(now)
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173,http://127.0.0.1:5173")
+    origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+    return origins or ["http://localhost:5173"]
+
+
+def _verify_app_token(x_api_key: str | None = Header(default=None)) -> None:
+    expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
+    if not expected:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing access token.")
+
+
+def create_app(db_path: str | None = None) -> FastAPI:
+    resolved_db_path = db_path or os.getenv("COMPETE_AI_DB_PATH", "data.json")
+    app = FastAPI(title="Compete AI API", version="0.1.0")
+    app.state.db_path = resolved_db_path
+    app.state.jobs = JobManager()
+    app.state.rate_limiter = SlidingWindowRateLimiter(
+        per_minute=RATE_LIMIT_PER_MIN,
+        per_hour=RATE_LIMIT_PER_HOUR,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_get_allowed_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-API-Key"],
+    )
+
+    @app.get("/api/health")
+    def health():
+        return {
+            "status": "ok",
+            "oxylabs_configured": bool(os.getenv("OXYLABS_API_KEY")),
+            "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
+            "allowed_domains": list(ALLOWED_DOMAINS),
+        }
+
+    @app.post("/api/analyze", dependencies=[Depends(_verify_app_token)])
+    def start_analysis(payload: AnalyzeRequest, request: Request):
+        db = Database(db_path=app.state.db_path)
+
+        if not payload.force_refresh:
+            cached_product = db.get_product(payload.asin, payload.domain)
+            cached_analysis = db.get_analysis(payload.asin, payload.domain)
+            if (
+                cached_product
+                and db.is_fresh(cached_product)
+                and cached_analysis
+                and db.is_fresh(cached_analysis)
+            ):
+                competitors = db.get_competitors(payload.asin, payload.domain)
+                return {
+                    "status": "cached",
+                    "result": {
+                        "product": cached_product,
+                        "competitors": competitors,
+                        "metrics": compute_market_metrics(cached_product, competitors),
+                        "analysis": cached_analysis.get("analysis"),
+                        "cached": True,
+                    },
+                }
+        else:
+            cached_product = db.get_product(payload.asin, payload.domain)
+            if cached_product and db.is_fresh(cached_product, ttl_seconds=60):
+                raise HTTPException(
+                    status_code=429,
+                    detail="Please wait 60s before forcing a live refresh for this ASIN.",
+                )
+
+        client_ip = request.client.host if request.client else "unknown"
+        app.state.rate_limiter.check(client_ip)
+
+        job, deduplicated = app.state.jobs.submit_or_reuse(payload, app.state.db_path)
+        return {
+            "status": job.status,
+            "job_id": job.job_id,
+            "deduplicated": deduplicated,
+        }
+
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(_verify_app_token)])
+    def get_job_status(job_id: str):
+        job = app.state.jobs.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "step": job.step,
+            "message": job.message,
+            "progress": job.progress,
+            "result": job.result if job.status == "completed" else None,
+            "error": job.error if job.status == "failed" else None,
+        }
+
+    @app.get("/api/jobs/{job_id}/events", dependencies=[Depends(_verify_app_token)])
+    async def stream_job_events(job_id: str, request: Request):
+        if not app.state.jobs.get_job(job_id):
+            raise HTTPException(status_code=404, detail="Job not found.")
+
+        async def event_generator():
+            sent_index = 0
+            start_time = time.time()
+            while True:
+                if await request.is_disconnected():
+                    break
+                job = app.state.jobs.get_job(job_id)
+                if not job:
+                    yield f"event: error\ndata: {json.dumps({'message': 'Job expired'})}\n\n"
+                    break
+
+                with app.state.jobs._lock:
+                    pending = list(job.events[sent_index:])
+                    sent_index += len(pending)
+                    status = job.status
+                    result = job.result
+                    error = job.error
+
+                for ev in pending:
+                    yield f"event: progress\ndata: {json.dumps(ev)}\n\n"
+
+                if status == "completed":
+                    yield f"event: completed\ndata: {json.dumps({'result': result})}\n\n"
+                    break
+                if status == "failed":
+                    yield f"event: error\ndata: {json.dumps({'message': error or 'Analysis failed'})}\n\n"
+                    break
+                if (time.time() - start_time) > 180:
+                    yield f"event: error\ndata: {json.dumps({'message': 'Stream timed out'})}\n\n"
+                    break
+
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/products", dependencies=[Depends(_verify_app_token)])
+    def list_products():
+        db = Database(db_path=app.state.db_path)
+        targets = db.list_target_products()
+        return {"items": targets[:50]}
+
+    @app.get("/api/products/{asin}", dependencies=[Depends(_verify_app_token)])
+    def get_product_bundle(
+        asin: str,
+        domain: str | None = FastAPIQuery(default=None),
+    ):
+        try:
+            valid_asin = validate_asin(asin)
+            valid_domain = validate_domain(domain) if domain else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        db = Database(db_path=app.state.db_path)
+        product = db.get_product(valid_asin, domain=valid_domain)
+        if not product:
+            raise HTTPException(status_code=404, detail="Product not found in cache.")
+
+        effective_domain = product.get("amazon_domain") or valid_domain or "com"
+        competitors = db.get_competitors(valid_asin, domain=effective_domain)
+        analysis_record = db.get_analysis(valid_asin, domain=effective_domain)
+
+        return {
+            "product": product,
+            "competitors": competitors,
+            "metrics": compute_market_metrics(product, competitors),
+            "analysis": analysis_record.get("analysis") if analysis_record else None,
+            "cached": True,
+        }
+
+    return app
+
+
+app = create_app()

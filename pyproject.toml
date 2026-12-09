@@ -8,12 +8,19 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "fastapi>=0.115.0",
     "langchain>=1.4.6",
-    "langchain-openai>=1.7.2",
-    "openai>=3.36.0",
+    "langchain-google-genai>=2.0.0",
     "python-dotenv>=1.2.4",
+    "requests>=2.32.0",
     "streamlit>=1.66.1",
     "tinydb>=4.9.0",
+    "uvicorn>=0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
 ]
 
 [project.scripts]

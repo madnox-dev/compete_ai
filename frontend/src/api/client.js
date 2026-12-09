@@ -1,0 +1,134 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+
+function buildHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = import.meta.env.VITE_APP_ACCESS_TOKEN;
+  if (token) {
+    headers["X-API-Key"] = token;
+  }
+  return headers;
+}
+
+async function parseJsonOrThrow(response) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = data?.detail || data?.message || `Request failed (${response.status})`;
+    const message = Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : String(detail);
+    throw new Error(message);
+  }
+  return data;
+}
+
+export async function fetchHealth() {
+  const res = await fetch(`${API_BASE}/api/health`, { headers: buildHeaders() });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchHistory() {
+  const res = await fetch(`${API_BASE}/api/products`, { headers: buildHeaders() });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchCachedProduct(asin, domain) {
+  const params = domain ? `?domain=${encodeURIComponent(domain)}` : "";
+  const res = await fetch(`${API_BASE}/api/products/${encodeURIComponent(asin)}${params}`, {
+    headers: buildHeaders(),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function startAnalysis(payload) {
+  const res = await fetch(`${API_BASE}/api/analyze`, {
+    method: "POST",
+    headers: buildHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchJobStatus(jobId) {
+  const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`, {
+    headers: buildHeaders(),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export function subscribeJobEvents(jobId, { onProgress, onCompleted, onError }) {
+  const url = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/events`;
+  let closed = false;
+  let pollTimer = null;
+
+  const startPollingFallback = () => {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(async () => {
+      if (closed) return;
+      try {
+        const snap = await fetchJobStatus(jobId);
+        onProgress?.({ step: snap.step, message: snap.message, progress: snap.progress });
+        if (snap.status === "completed") {
+          cleanup();
+          onCompleted?.(snap.result);
+        } else if (snap.status === "failed") {
+          cleanup();
+          onError?.(new Error(snap.error || "Analysis failed."));
+        }
+      } catch (err) {
+        cleanup();
+        onError?.(err);
+      }
+    }, 1200);
+  };
+
+  let es = null;
+  if (typeof EventSource !== "undefined" && !import.meta.env.VITE_APP_ACCESS_TOKEN) {
+    es = new EventSource(url);
+    es.addEventListener("progress", (e) => {
+      try {
+        onProgress?.(JSON.parse(e.data));
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.addEventListener("completed", (e) => {
+      try {
+        const parsed = JSON.parse(e.data);
+        cleanup();
+        onCompleted?.(parsed.result);
+      } catch (err) {
+        cleanup();
+        onError?.(err);
+      }
+    });
+    es.addEventListener("error", (e) => {
+      if (e?.data) {
+        try {
+          const parsed = JSON.parse(e.data);
+          cleanup();
+          onError?.(new Error(parsed.message || "Analysis stream failed."));
+          return;
+        } catch {
+          // fall back to polling
+        }
+      }
+      es?.close();
+      es = null;
+      startPollingFallback();
+    });
+  } else {
+    startPollingFallback();
+  }
+
+  function cleanup() {
+    closed = true;
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  return cleanup;
+}

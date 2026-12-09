@@ -58,6 +58,12 @@ htmlcov/
 *.sqlite3
 *.db
 *.log
+data.json
+*.tinydb
+
+# Frontend (Vite / React)
+frontend/node_modules/
+frontend/dist/
 
 # Editor & OS files
 .idea/
