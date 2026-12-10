@@ -1,0 +1,6 @@
+*.jsx linguist-detectable=true
+*.js linguist-detectable=true
+*.css linguist-detectable=true
+*.py linguist-detectable=true
+uv.lock linguist-generated=true
+frontend/package-lock.json linguist-generated=true
