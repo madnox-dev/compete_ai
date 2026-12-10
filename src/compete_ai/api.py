@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from compete_ai.db import Database
+from compete_ai.db import Database, resolve_db_path
 from compete_ai.oxylabs_client import (
     ALLOWED_DOMAINS,
     ASIN_PATTERN,
@@ -224,15 +224,7 @@ class JobManager:
         except ValueError as exc:
             self._fail_job(job_id, str(exc))
         except Exception as exc:
-            msg = str(exc)
-            if "401" in msg or "Unauthorized" in msg or "API_KEY_INVALID" in msg:
-                safe_msg = "API authentication failed (401). Check OXYLABS_API_KEY and GEMINI_API_KEY in .env."
-            elif "402" in msg or "Quota" in msg or "RESOURCE_EXHAUSTED" in msg or "429" in msg:
-                safe_msg = "Upstream API quota or rate limit exceeded. Please wait or check your Oxylabs/Gemini balance."
-            elif "NOT_FOUND" in msg or "404" in msg:
-                safe_msg = "Requested resource or Gemini model was not found (404). Check GEMINI_MODEL or ASIN/domain."
-            else:
-                safe_msg = "Failed to complete scraping or AI analysis. Please try again."
+            _, safe_msg = _map_upstream_error(exc)
             self._fail_job(job_id, safe_msg)
         finally:
             with self._lock:
@@ -289,8 +281,23 @@ def _verify_app_token(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing access token.")
 
 
+def _is_vercel() -> bool:
+    return bool(os.getenv("VERCEL"))
+
+
+def _map_upstream_error(exc: Exception) -> tuple[int, str]:
+    msg = str(exc)
+    if "401" in msg or "Unauthorized" in msg or "API_KEY_INVALID" in msg:
+        return 401, "API authentication failed (401). Check OXYLABS_API_KEY and GEMINI_API_KEY in .env."
+    if "402" in msg or "Quota" in msg or "RESOURCE_EXHAUSTED" in msg or "429" in msg:
+        return 429, "Upstream API quota or rate limit exceeded. Please wait or check your Oxylabs/Gemini balance."
+    if "NOT_FOUND" in msg or "404" in msg:
+        return 404, "Requested resource or Gemini model was not found (404). Check GEMINI_MODEL or ASIN/domain."
+    return 502, "Failed to complete scraping or AI analysis. Please try again."
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
-    resolved_db_path = db_path or os.getenv("COMPETE_AI_DB_PATH", "data.json")
+    resolved_db_path = resolve_db_path(db_path)
     app = FastAPI(title="Compete AI API", version="0.1.0")
     app.state.db_path = resolved_db_path
     app.state.jobs = JobManager()
@@ -350,6 +357,25 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         client_ip = request.client.host if request.client else "unknown"
         app.state.rate_limiter.check(client_ip)
+
+        if _is_vercel():
+            try:
+                result = run_full_analysis(
+                    asin=payload.asin,
+                    domain=payload.domain,
+                    geo_location=payload.geo_location,
+                    max_competitors=payload.max_competitors,
+                    force_refresh=payload.force_refresh,
+                    db=db,
+                )
+                return {"status": "cached", "result": result}
+            except RefreshCooldownError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                status_code, safe_msg = _map_upstream_error(exc)
+                raise HTTPException(status_code=status_code, detail=safe_msg) from exc
 
         job, deduplicated = app.state.jobs.submit_or_reuse(payload, app.state.db_path)
         return {

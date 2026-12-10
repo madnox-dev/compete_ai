@@ -7,7 +7,7 @@ import pytest
 import requests
 
 from compete_ai.api import create_app, extract_asin_input
-from compete_ai.db import Database
+from compete_ai.db import Database, resolve_db_path
 from compete_ai.llm import AnalysisOutput, CompetitorInsights, _ground_output, _sanitize_text, analyze_competitors
 from compete_ai.oxylabs_client import (
     clean_name,
@@ -257,3 +257,40 @@ def test_api_guardrails_and_routes(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_ACCESS_TOKEN", "secret-token")
     assert client.get("/api/products").status_code == 401
     assert client.get("/api/products", headers={"X-API-Key": "secret-token"}).status_code == 200
+
+
+def test_vercel_serverless_db_path_and_inline_analyze(tmp_path, monkeypatch):
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("COMPETE_AI_DB_PATH", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    assert resolve_db_path() == "data.json"
+
+    monkeypatch.setenv("VERCEL", "1")
+    assert resolve_db_path() == "/tmp/data.json"
+
+    custom_db = str(tmp_path / "vercel_inline.json")
+    monkeypatch.setenv("DB_PATH", custom_db)
+    assert resolve_db_path() == custom_db
+
+    import app as root_app
+    assert root_app.app is not None
+
+    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    vercel_app = create_app(db_path=custom_db)
+    client = TestClient(vercel_app)
+
+    fake_bundle = {
+        "product": {"asin": "B0HJ255RGS", "amazon_domain": "in", "price": 26997.0, "rating": 3.8},
+        "competitors": [],
+        "metrics": {"competitor_count": 0},
+        "analysis": {"summary": "Test", "positioning": "Test", "positioning_label": "Value Leader", "top_competitors": [], "recommendations": []},
+        "cached": False,
+    }
+
+    with patch("compete_ai.api.run_full_analysis", return_value=fake_bundle) as mock_run:
+        res = client.post("/api/analyze", json={"asin": "B0HJ255RGS", "domain": "in"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "cached"
+        assert body["result"]["product"]["asin"] == "B0HJ255RGS"
+        mock_run.assert_called_once()

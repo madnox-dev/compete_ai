@@ -1,0 +1,13 @@
+.venv/
+.env
+.env.*
+!.env.example
+data.json
+*.tinydb
+frontend/
+tests/
+assets/
+Compete_AI_Documentation.docx
+__pycache__/
+*.pyc
+.pytest_cache/

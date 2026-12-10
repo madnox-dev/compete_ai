@@ -31,14 +31,26 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
+def resolve_db_path(db_path: str | None = None) -> str:
+    if db_path:
+        return db_path
+    env_path = os.getenv("DB_PATH") or os.getenv("COMPETE_AI_DB_PATH")
+    if env_path:
+        return env_path
+    if os.getenv("VERCEL"):
+        return "/tmp/data.json"
+    return "data.json"
+
+
 class Database:
     """Thread-safe TinyDB wrapper for scraped Amazon products and LLM analyses."""
 
-    def __init__(self, db_path: str = "data.json"):
-        dirname = os.path.dirname(db_path)
+    def __init__(self, db_path: str | None = None):
+        resolved_input = resolve_db_path(db_path)
+        dirname = os.path.dirname(resolved_input)
         if dirname:
             os.makedirs(dirname, exist_ok=True)
-        self.db_path = os.path.abspath(db_path)
+        self.db_path = os.path.abspath(resolved_input)
         self._lock, self.db = _get_lock_and_db(self.db_path)
         with self._lock:
             self.products = self.db.table("products")
