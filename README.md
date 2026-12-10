@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/cover.png" alt="Compete AI — Analyze, Compare, Outperform" width="100%" />
+<img src="assets/cover.png" alt="Compete AI — Analyze, Compare, Outperform" width="50%" />
 
 # Compete AI
 
