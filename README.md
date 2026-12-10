@@ -8,12 +8,15 @@
 
 Live Amazon ASIN scraping, automated competitor discovery, market positioning analytics, and grounded Gemini AI strategy playbooks — powered by **FastAPI**, **Oxylabs Web API**, **Google Gemini**, and an interactive **ReactJS + Tailwind + React Bits** dashboard.
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-0EA5E9?style=for-the-badge&logo=vercel&logoColor=white)](https://frontend-eta-ecru-54.vercel.app)
 ![Python](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white)
 ![Google Gemini](https://img.shields.io/badge/Gemini-3.5_Flash_Lite-4285F4?style=for-the-badge&logo=google&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-10B981?style=for-the-badge)
+
+**Live App:** https://frontend-eta-ecru-54.vercel.app
 
 </div>
 

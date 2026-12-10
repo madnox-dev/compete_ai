@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://<BACKEND_URL>/api/:path*"
+      "destination": "https://competeai-one.vercel.app/api/:path*"
     }
   ]
 }
