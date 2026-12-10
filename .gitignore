@@ -1,11 +1,16 @@
 # Environment Variables & Secrets
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
+!**/.env.example
 *.pem
 *.key
 *.cert
 *.crt
+*.p12
+*.pfx
 credentials.json
 token.json
 client_secrets.json
@@ -73,4 +78,6 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 
-.vercel
+# Vercel local project links & secrets
+.vercel/
+**/.vercel/
