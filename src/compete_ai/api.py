@@ -448,6 +448,8 @@ def _map_upstream_error(exc: Exception) -> tuple[int, str]:
         return 429, "Upstream API quota or rate limit exceeded. Please wait or check your Oxylabs/Gemini balance."
     if "NOT_FOUND" in msg or "404" in msg:
         return 404, "Requested resource or Gemini model was not found (404). Check GEMINI_MODEL or ASIN/domain."
+    if "503" in msg or "ServiceUnavailable" in msg or "UNAVAILABLE" in msg:
+        return 503, "Upstream AI service is temporarily unavailable (503). Please try again shortly."
     if isinstance(exc, TimeoutError) or "timed out" in msg.lower():
         return 504, "Upstream scraping or AI request timed out. Please try again."
     return 502, "Failed to complete scraping or AI analysis. Please try again."

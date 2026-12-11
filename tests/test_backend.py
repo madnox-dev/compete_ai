@@ -598,3 +598,27 @@ def test_timeout_mapping_and_partial_search_resilience():
         found = search_competitors("Echo Dot", domain="com", pages=1, exclude_asin="B09B8V1LZ3")
         assert len(found) == 1
         assert found[0]["asin"] == "B0COMP0001"
+
+
+def test_gemini_503_transient_fallback(tmp_path, monkeypatch):
+    from compete_ai.api import _map_upstream_error
+    from compete_ai.llm import analyze_competitors
+
+    status, _ = _map_upstream_error(RuntimeError("503 Service Unavailable"))
+    assert status == 503
+
+    db = Database(db_path=str(tmp_path / "gem503.json"))
+    db.upsert_product({"asin": "B0TARGET01", "amazon_domain": "in", "title": "Target", "price": 100.0, "currency": "INR", "rating": 4.2})
+    db.upsert_product({"asin": "B0COMP0002", "parent_asin": "B0TARGET01", "amazon_domain": "in", "title": "Rival", "price": 120.0, "currency": "INR", "rating": 4.0})
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "100")
+
+    def _unavailable_llm(_payload):
+        raise RuntimeError("503 Service Unavailable: model overloaded")
+
+    with patch("compete_ai.llm.ChatGoogleGenerativeAI", return_value=_unavailable_llm), patch("compete_ai.llm.time.sleep"):
+        report = analyze_competitors("B0TARGET01", domain="in", db=db)
+        assert report["positioning_label"] == "Market Contender"
+        assert "overloaded" in report["positioning"].lower()
+        assert len(report["top_competitors"]) == 1

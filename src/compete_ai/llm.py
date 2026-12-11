@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import threading
+import time
 from typing import List, Optional
 
 from dotenv import load_dotenv
@@ -275,6 +276,31 @@ def analyze_competitors(
     }
 
     result: AnalysisOutput | None = None
+
+    def _fallback(positioning_note: str) -> AnalysisOutput:
+        return AnalysisOutput(
+            summary=(
+                f"Analyzed {len(competitors)} competitor listings for {invoke_payload['asin']}. "
+                "Review the comparison metrics and ranked cards for exact pricing."
+            ),
+            positioning=positioning_note,
+            positioning_label="Market Contender",
+            top_competitors=[
+                CompetitorInsights(
+                    asin=c["asin"],
+                    title=c.get("title"),
+                    price=c.get("price"),
+                    currency=c.get("currency"),
+                    rating=c.get("rating"),
+                    key_points=[],
+                )
+                for c in competitors[:5]
+            ],
+            recommendations=[
+                "Compare your price and rating against the top-ranked direct competitors above."
+            ],
+        )
+
     for attempt in range(2):
         try:
             result = chain.invoke(invoke_payload)
@@ -283,28 +309,24 @@ def analyze_competitors(
             if attempt == 0:
                 continue
             logger.warning("Gemini output failed schema validation twice; returning structured fallback.")
-            result = AnalysisOutput(
-                summary=(
-                    f"Analyzed {len(competitors)} competitor listings for {invoke_payload['asin']}. "
-                    "Review the comparison metrics and ranked cards for exact pricing."
-                ),
-                positioning="Structured AI narrative was unavailable; refer to deterministic market metrics.",
-                positioning_label="Market Contender",
-                top_competitors=[
-                    CompetitorInsights(
-                        asin=c["asin"],
-                        title=c.get("title"),
-                        price=c.get("price"),
-                        currency=c.get("currency"),
-                        rating=c.get("rating"),
-                        key_points=[],
-                    )
-                    for c in competitors[:5]
-                ],
-                recommendations=[
-                    "Compare your price and rating against the top-ranked direct competitors above."
-                ],
+            result = _fallback("Structured AI narrative was unavailable; refer to deterministic market metrics.")
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            is_fatal = any(
+                marker in err_lower
+                for marker in ("401", "403", "404", "429", "api_key_invalid", "quota", "resource_exhausted", "not_found")
             )
+            is_transient = any(
+                marker in err_lower
+                for marker in ("503", "service unavailable", "unavailable", "overloaded", "timed out", "deadline")
+            )
+            if is_fatal or not is_transient:
+                raise
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            logger.warning("Gemini temporarily unavailable (%s); returning structured fallback.", type(exc).__name__)
+            result = _fallback("AI narrative temporarily unavailable (service overloaded); deterministic metrics shown.")
 
     grounded = _ground_output(result, competitors)
     data = grounded.model_dump()
