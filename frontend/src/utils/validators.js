@@ -20,17 +20,26 @@ const AMAZON_PATH_ASIN_REGEX = /\/(?:dp|gp\/product|gp\/aw\/d)\/([A-Z0-9]{10})(?
 
 export function extractAsinAndDomain(rawInput) {
   const text = (rawInput || "").trim();
-  if (!text) {
-    return { error: "Enter a 10-character ASIN or an Amazon product URL." };
+  if (!text || text.length > 500) {
+    return { error: "Enter a valid 10-character ASIN or an https:// Amazon product URL." };
   }
 
-  if (text.toLowerCase().startsWith("http") || text.includes("/") || text.includes(".")) {
+  if (text.includes(":") || text.includes("/") || text.includes(".")) {
+    if (!text.toLowerCase().startsWith("https://")) {
+      return { error: "Only official https:// Amazon product URLs or 10-character ASINs are supported." };
+    }
     try {
-      const normalizedUrl = text.toLowerCase().startsWith("http") ? text : `https://${text}`;
-      const url = new URL(normalizedUrl);
-      const hostMatch = url.hostname.match(AMAZON_HOST_REGEX);
+      const url = new URL(text);
+      if (url.protocol !== "https:" || url.username || url.password || url.port || url.host.includes("@")) {
+        return { error: "Invalid Amazon URL format." };
+      }
+      const host = url.hostname.toLowerCase().replace(/\.$/, "");
+      if (host === "localhost" || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+        return { error: "Only official Amazon product URLs are supported." };
+      }
+      const hostMatch = host.match(AMAZON_HOST_REGEX);
       if (!hostMatch) {
-        return { error: "Only official Amazon product URLs or 10-character ASINs are supported." };
+        return { error: "Only official Amazon product URLs are supported." };
       }
       const pathMatch = url.pathname.match(AMAZON_PATH_ASIN_REGEX);
       if (!pathMatch) {
@@ -48,7 +57,7 @@ export function extractAsinAndDomain(rawInput) {
 
   const upper = text.toUpperCase();
   if (!ASIN_REGEX.test(upper)) {
-    return { error: "ASIN must be 10 alphanumeric characters (e.g. B0CXSE23DW)." };
+    return { error: "ASIN must be 10 alphanumeric characters." };
   }
   return { asin: upper, domain: null };
 }

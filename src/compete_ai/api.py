@@ -3,6 +3,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -14,8 +15,9 @@ import uuid
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query as FastAPIQuery, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from compete_ai.db import Database, resolve_db_path
@@ -53,6 +55,7 @@ AMAZON_URL_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 AMAZON_ASIN_IN_PATH_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 JOB_TTL_SECONDS = 900
 MAX_JOBS_IN_MEMORY = 100
@@ -61,21 +64,44 @@ RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "5"))
 RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "25"))
 
 
-def extract_asin_input(raw_value: str) -> tuple[str, str | None]:
-    """Accept a 10-char ASIN or an official Amazon product URL; reject other URLs."""
-    text = (raw_value or "").strip()
-    if not text:
-        raise ValueError("ASIN or Amazon product URL is required.")
+def _is_ip_or_local_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h == "localhost" or h.endswith(".localhost") or h.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(h.strip("[]"))
+        return True
+    except ValueError:
+        return False
 
-    if text.lower().startswith(("http://", "https://")) or "/" in text or "." in text:
-        candidate_url = text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
-        parsed = urlparse(candidate_url)
-        host = (parsed.hostname or "").lower()
-        if not AMAZON_URL_HOST_RE.match(host):
-            raise ValueError("Only official Amazon product URLs or 10-character ASINs are allowed.")
+
+def extract_asin_input(raw_value: str) -> tuple[str, str | None]:
+    """Accept a 10-char ASIN or an official https:// Amazon product URL; reject all other URLs."""
+    text = (raw_value or "").strip()
+    if not text or len(text) > 500:
+        raise ValueError("Invalid ASIN or Amazon URL.")
+
+    if ":" in text or "/" in text or "." in text:
+        if not text.lower().startswith("https://"):
+            raise ValueError("Only https Amazon product URLs or 10-character ASINs are allowed.")
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("Only https Amazon product URLs are allowed.")
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            raise ValueError("Invalid URL format.")
+        try:
+            if parsed.port is not None:
+                raise ValueError("Non-standard ports are not allowed.")
+        except ValueError as exc:
+            raise ValueError("Invalid URL port.") from exc
+
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if _is_ip_or_local_host(host) or not AMAZON_URL_HOST_RE.match(host):
+            raise ValueError("Only official Amazon product URLs are allowed.")
+
         match = AMAZON_ASIN_IN_PATH_RE.search(parsed.path)
         if not match:
-            raise ValueError("Could not extract a valid 10-character ASIN from that Amazon URL.")
+            raise ValueError("Could not find a valid ASIN in that Amazon URL.")
         extracted_domain = host.split("amazon.", 1)[1]
         return match.group(1).upper(), extracted_domain
 
@@ -314,6 +340,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_headers=["Content-Type", "X-API-Key"],
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": "Invalid request parameters."})
+
     @app.get("/api/health")
     def health():
         return {
@@ -386,6 +416,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(_verify_app_token)])
     def get_job_status(job_id: str):
+        if not JOB_ID_RE.match(job_id):
+            raise HTTPException(status_code=422, detail="Invalid job ID.")
         job = app.state.jobs.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found.")
@@ -401,6 +433,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/jobs/{job_id}/events", dependencies=[Depends(_verify_app_token)])
     async def stream_job_events(job_id: str, request: Request):
+        if not JOB_ID_RE.match(job_id):
+            raise HTTPException(status_code=422, detail="Invalid job ID.")
         if not app.state.jobs.get_job(job_id):
             raise HTTPException(status_code=404, detail="Job not found.")
 
@@ -452,13 +486,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/products/{asin}", dependencies=[Depends(_verify_app_token)])
     def get_product_bundle(
         asin: str,
-        domain: str | None = FastAPIQuery(default=None),
+        domain: str | None = FastAPIQuery(default=None, max_length=10),
     ):
         try:
             valid_asin = validate_asin(asin)
             valid_domain = validate_domain(domain) if domain else None
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail="Invalid ASIN or domain.") from exc
 
         db = Database(db_path=app.state.db_path)
         product = db.get_product(valid_asin, domain=valid_domain)

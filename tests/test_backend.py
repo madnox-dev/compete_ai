@@ -18,8 +18,10 @@ from compete_ai.oxylabs_client import (
     scrape_multiple_products,
     search_competitors,
     validate_asin,
+    validate_category_id,
     validate_domain,
     validate_geo,
+    validate_sort_by,
 )
 from compete_ai.services import RefreshCooldownError, compute_market_metrics, run_full_analysis
 
@@ -251,7 +253,7 @@ def test_api_guardrails_and_routes(tmp_path, monkeypatch):
     # History endpoints
     assert len(client.get("/api/products").json()["items"]) == 1
     assert client.get("/api/products/B0CXSE23DW?domain=com").status_code == 200
-    assert client.get("/api/products/BAD").status_code == 400
+    assert client.get("/api/products/BAD").status_code == 422
 
     # Optional APP_ACCESS_TOKEN enforcement
     monkeypatch.setenv("APP_ACCESS_TOKEN", "secret-token")
@@ -294,3 +296,53 @@ def test_vercel_serverless_db_path_and_inline_analyze(tmp_path, monkeypatch):
         assert body["status"] == "cached"
         assert body["result"]["product"]["asin"] == "B0HJ255RGS"
         mock_run.assert_called_once()
+
+
+def test_phase1_input_validation_and_ssrf_protections(tmp_path, monkeypatch):
+    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    app = create_app(db_path=str(tmp_path / "p1.json"))
+    client = TestClient(app)
+
+    # Lowercase ASIN accepted & normalized
+    asin, domain = extract_asin_input("  b0hj255rgs  ")
+    assert asin == "B0HJ255RGS"
+    assert domain is None
+
+    # Valid https Amazon URL
+    asin2, domain2 = extract_asin_input("https://www.amazon.in/dp/b0hj255rgs?ref=1")
+    assert asin2 == "B0HJ255RGS"
+    assert domain2 == "in"
+
+    # Bad ASIN lengths / characters
+    for bad_asin in ["SHORT", "TOOLONG12345", "B0HJ255RG!", "../etc/pwd"]:
+        with pytest.raises(ValueError):
+            validate_asin(bad_asin)
+
+    # SSRF / scheme / userinfo / port / lookalike / IP / localhost rejections
+    bad_urls = [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://www.amazon.com/dp/B0HJ255RGS",
+        "https://localhost/dp/B0HJ255RGS",
+        "https://127.0.0.1/dp/B0HJ255RGS",
+        "https://169.254.169.254/latest/meta-data/B0HJ255RGS",
+        "https://10.0.0.1/dp/B0HJ255RGS",
+        "https://[::1]/dp/B0HJ255RGS",
+        "https://amazon.com.evil.com/dp/B0HJ255RGS",
+        "https://www.amazon.com@evil.com/dp/B0HJ255RGS",
+        "https://www.amazon.com:8443/dp/B0HJ255RGS",
+        "https://www.amazon.com/dp/" + ("A" * 510),
+    ]
+    for bad in bad_urls:
+        res = client.post("/api/analyze", json={"asin": bad})
+        assert res.status_code == 422
+        assert bad not in res.text
+
+    # sort_by, category_id, job_id validation
+    assert validate_sort_by("price_asc") == "price_asc"
+    with pytest.raises(ValueError):
+        validate_sort_by("invalid_sort")
+    assert validate_category_id("12097479011") == "12097479011"
+    with pytest.raises(ValueError):
+        validate_category_id("electronics;drop")
+    assert client.get("/api/jobs/not-a-valid-job-id").status_code == 422

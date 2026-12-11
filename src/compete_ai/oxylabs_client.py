@@ -25,6 +25,8 @@ ALLOWED_DOMAINS = (
 )
 ASIN_PATTERN = re.compile(r"^[A-Z0-9]{10}$")
 GEO_PATTERN = re.compile(r"^[A-Za-z0-9\s\-]{2,12}$")
+CATEGORY_ID_PATTERN = re.compile(r"^\d{1,20}$")
+ALLOWED_SORT_BY = ("featured", "price_asc", "price_desc", "avg_rating")
 
 REQUEST_TIMEOUT_SECONDS = 25
 MAX_RETRIES = 2
@@ -45,7 +47,25 @@ def validate_asin(asin: str) -> str:
 def validate_domain(domain: str | None) -> str:
     cleaned = (domain or "com").strip().lower()
     if cleaned not in ALLOWED_DOMAINS:
-        raise ValueError(f"Unsupported Amazon domain '{cleaned}'. Allowed: {', '.join(ALLOWED_DOMAINS)}.")
+        raise ValueError("Unsupported Amazon domain.")
+    return cleaned
+
+
+def validate_sort_by(sort_by: str | None) -> str:
+    cleaned = (sort_by or "featured").strip().lower()
+    if cleaned not in ALLOWED_SORT_BY:
+        raise ValueError("Unsupported sort option.")
+    return cleaned
+
+
+def validate_category_id(category_id: str | None) -> str | None:
+    if category_id is None:
+        return None
+    cleaned = str(category_id).strip()
+    if not cleaned:
+        return None
+    if not CATEGORY_ID_PATTERN.match(cleaned):
+        raise ValueError("Invalid category ID format.")
     return cleaned
 
 
@@ -291,7 +311,7 @@ def _extract_numeric_category_id(categories) -> str | None:
             cid = cat.get("id") or cat.get("category_id") or cat.get("ladder")
             if cid and str(cid).isdigit():
                 return str(cid)
-        elif isinstance(cat, str) and cat.strip().isdigit():
+        elif isinstance(cat, str) and CATEGORY_ID_PATTERN.match(cat.strip()):
             return cat.strip()
     return None
 
@@ -333,13 +353,14 @@ def search_competitors(
                 "domain": valid_domain,
                 "start_page": page,
                 "pages": 1,
-                "sort_by": sort_by,
+                "sort_by": validate_sort_by(sort_by),
                 "output": ["json"],
             }
             if valid_geo:
                 payload["location"] = valid_geo
-            if category_id:
-                payload["category_id"] = category_id
+            valid_cat_id = validate_category_id(category_id)
+            if valid_cat_id:
+                payload["category_id"] = valid_cat_id
 
             calls_made += 1
             content = extract_content(post_query(payload, endpoint="amazon/search"))
