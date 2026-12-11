@@ -320,12 +320,21 @@ class UpstashRateLimiter:
         resp = requests.post(
             f"{self.rest_url}/pipeline",
             headers={"Authorization": f"Bearer {self.rest_token}"},
-            json=[["INCR", key], ["EXPIRE", key, str(ttl), "NX"]],
+            json=[["INCR", key], ["TTL", key]],
             timeout=5,
         )
         resp.raise_for_status()
         data = resp.json()
-        return int(data[0]["result"])
+        count = int(data[0]["result"])
+        current_ttl = int(data[1]["result"])
+        if count == 1 or current_ttl < 0:
+            requests.post(
+                f"{self.rest_url}/pipeline",
+                headers={"Authorization": f"Bearer {self.rest_token}"},
+                json=[["EXPIRE", key, ttl]],
+                timeout=5,
+            )
+        return count
 
     def check(self, key: str) -> None:
         try:
@@ -364,11 +373,19 @@ class DailyAnalysisCap:
                 resp = requests.post(
                     f"{self.rest_url}/pipeline",
                     headers={"Authorization": f"Bearer {self.rest_token}"},
-                    json=[["INCR", f"daily:analysis:{today}"], ["EXPIRE", f"daily:analysis:{today}", "86400", "NX"]],
+                    json=[["INCR", f"daily:analysis:{today}"], ["TTL", f"daily:analysis:{today}"]],
                     timeout=5,
                 )
                 resp.raise_for_status()
-                count = int(resp.json()[0]["result"])
+                data = resp.json()
+                count = int(data[0]["result"])
+                if count == 1 or int(data[1]["result"]) < 0:
+                    requests.post(
+                        f"{self.rest_url}/pipeline",
+                        headers={"Authorization": f"Bearer {self.rest_token}"},
+                        json=[["EXPIRE", f"daily:analysis:{today}", 86400]],
+                        timeout=5,
+                    )
                 if count > self.limit:
                     raise HTTPException(status_code=503, detail="Daily analysis capacity reached.")
                 return
@@ -471,8 +488,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
     )
-    upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
-    upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').strip("'")
+    upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"').strip("'")
+    if upstash_token.lower().startswith("bearer "):
+        upstash_token = upstash_token[7:].strip()
     per_min = int(os.getenv("RATE_LIMIT_PER_MIN", str(RATE_LIMIT_PER_MIN)))
     per_hr = int(os.getenv("RATE_LIMIT_PER_HOUR", str(RATE_LIMIT_PER_HOUR)))
     daily_limit = int(os.getenv("DAILY_ANALYSIS_LIMIT", str(DAILY_ANALYSIS_LIMIT)))
