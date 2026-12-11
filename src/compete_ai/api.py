@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -433,9 +434,43 @@ def _map_upstream_error(exc: Exception) -> tuple[int, str]:
     return 502, "Failed to complete scraping or AI analysis. Please try again."
 
 
+logger = logging.getLogger(__name__)
+
+
+class _SecretRedactingFilter(logging.Filter):
+    _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        msg = self._BEARER_RE.sub(r"\1[REDACTED]", msg)
+        for env_key in (
+            "OXYLABS_API_KEY",
+            "GEMINI_API_KEY",
+            "APP_ACCESS_TOKEN",
+            "UPSTASH_REDIS_REST_TOKEN",
+        ):
+            val = os.getenv(env_key, "")
+            if val and len(val) >= 6 and val in msg:
+                msg = msg.replace(val, "[REDACTED]")
+        record.msg = msg
+        record.args = ()
+        return True
+
+
+if not any(isinstance(f, _SecretRedactingFilter) for f in logger.filters):
+    logger.addFilter(_SecretRedactingFilter())
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     resolved_db_path = resolve_db_path(db_path)
-    app = FastAPI(title="Compete AI API", version="0.1.0")
+    is_prod = _is_production()
+    app = FastAPI(
+        title="Compete AI API",
+        version="0.1.0",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+    )
     upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
     upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
     per_min = int(os.getenv("RATE_LIMIT_PER_MIN", str(RATE_LIMIT_PER_MIN)))
@@ -479,9 +514,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_headers=["Content-Type", "X-API-Key"],
     )
 
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
         return JSONResponse(status_code=422, content={"detail": "Invalid request parameters."})
+
+    @app.exception_handler(Exception)
+    async def global_exception_handler(_request: Request, exc: Exception):
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("Unhandled request error request_id=%s type=%s", request_id, type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error (ref: {request_id})."},
+        )
 
     @app.get("/api/health")
     def health():

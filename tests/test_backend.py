@@ -490,6 +490,38 @@ def test_phase3_llm_and_database_safety(tmp_path, monkeypatch, caplog):
     cdb.close()
 
 
+def test_phase4_security_headers_error_hygiene_and_prod_docs(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    app = create_app(db_path=str(tmp_path / "p4.json"))
+
+    @app.get("/api/force-error")
+    def force_error():
+        raise RuntimeError("secret-db-path C:\\secret\\file.py")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("x-frame-options") == "DENY"
+    assert res.headers.get("referrer-policy") == "no-referrer"
+    assert res.headers.get("cache-control") == "no-store"
+
+    err_res = client.get("/api/force-error")
+    assert err_res.status_code == 500
+    assert "Internal server error" in err_res.json()["detail"]
+    assert "RuntimeError" not in err_res.text
+    assert "secret-db-path" not in err_res.text
+
+    # Production disables /docs, /redoc, /openapi.json
+    monkeypatch.setenv("ENV", "production")
+    prod_app = create_app(db_path=str(tmp_path / "p4_prod.json"))
+    prod_client = TestClient(prod_app)
+    assert prod_client.get("/docs").status_code == 404
+    assert prod_client.get("/redoc").status_code == 404
+    assert prod_client.get("/openapi.json").status_code == 404
+
+
 def test_phase1_input_validation_and_ssrf_protections(tmp_path, monkeypatch):
     monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
     app = create_app(db_path=str(tmp_path / "p1.json"))
