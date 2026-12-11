@@ -73,8 +73,8 @@ export default function TargetCursor({ enabled = true }) {
     const tick = () => {
       let targetX = mouse.x;
       let targetY = mouse.y;
-      let targetW = 26;
-      let targetH = 26;
+      let targetW = 22;
+      let targetH = 22;
 
       if (activeTarget && document.contains(activeTarget)) {
         const rect = activeTarget.getBoundingClientRect();
@@ -124,7 +124,7 @@ export default function TargetCursor({ enabled = true }) {
   return (
     <div
       aria-hidden="true"
-      className={`pointer-events-none fixed inset-0 z-50 transition-opacity duration-150 ${
+      className={`pointer-events-none fixed inset-0 z-[9999] transition-opacity duration-150 ${
         visible ? "opacity-100" : "opacity-0"
       }`}
     >

@@ -28,6 +28,7 @@ export default function HistoryDrawer({ open, onClose, items = [], onSelect }) {
               </div>
               <button
                 type="button"
+                data-cursor-target
                 onClick={onClose}
                 aria-label="Close history"
                 className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
@@ -46,6 +47,7 @@ export default function HistoryDrawer({ open, onClose, items = [], onSelect }) {
                   <button
                     key={`${item.asin}-${item.amazon_domain}`}
                     type="button"
+                    data-cursor-target
                     onClick={() => {
                       onSelect(item.asin, item.amazon_domain);
                       onClose();
