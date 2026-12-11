@@ -8,21 +8,25 @@ const STEPS = [
     num: "01",
     title: "Paste an ASIN or Amazon URL",
     desc: "Drop any 10-character ASIN or full Amazon link across 11 supported marketplaces with optional zip targeting.",
+    detail: "Validates ASINs & official amazon.<domain> URLs, then checks the 6-hour TinyDB cache first to save API credits.",
   },
   {
     num: "02",
     title: "Live Scrape & Competitor Discovery",
     desc: "Oxylabs Web API extracts target specs and discovers competing listings in real time over SSE.",
+    detail: "Scrapes target metadata, searches multiple sort strategies, and streams live progress percentages to the UI.",
   },
   {
     num: "03",
     title: "Market Quadrant & Ranked Rivals",
     desc: "Plots Price vs. Rating to spot sweet-spot opportunities and ranks competitors from strongest to weakest match.",
+    detail: "Computes Min, Median, Avg & Max price benchmarks deterministically and orders rivals by competitive strength.",
   },
   {
     num: "04",
     title: "Grounded Gemini Strategy Playbook",
     desc: "Turns raw marketplace data into a concise verdict badge, 3-line summary, and actionable recommendations.",
+    detail: "Verifies every ASIN against scraped listings to prevent hallucinations and unlocks 1-click Markdown/JSON export.",
   },
 ];
 
@@ -60,6 +64,16 @@ function StepCard({ step, index, activeIndex, onActivate, buttonRef }) {
         <h3 className="text-sm font-semibold text-white">{step.title}</h3>
       </div>
       <p className="mt-2.5 text-xs leading-relaxed text-slate-400">{step.desc}</p>
+      {isActive && step.detail && (
+        <motion.p
+          initial={{ opacity: 0, height: 0 }}
+          animate={{ opacity: 1, height: "auto" }}
+          transition={{ duration: 0.25 }}
+          className="mt-2.5 border-t border-sky-400/20 pt-2.5 text-[11px] leading-relaxed text-sky-200/90"
+        >
+          {step.detail}
+        </motion.p>
+      )}
     </button>
   );
 }
@@ -294,15 +308,13 @@ function PreviewStage({ activeIndex, onTrySample }) {
 
 export default function ScrollWalkthrough({ onTrySample }) {
   const [activeIndex, setActiveIndex] = useState(0);
-  const [targetY, setTargetY] = useState(0);
-  const gridRef = useRef(null);
-  const previewRef = useRef(null);
+  const runwayRef = useRef(null);
   const stepRefs = useRef([]);
   const reducedMotion = useReducedMotion();
 
   const { scrollYProgress } = useScroll({
-    target: gridRef,
-    offset: ["start 35%", "end 88%"],
+    target: runwayRef,
+    offset: ["start 15%", "end 85%"],
   });
 
   useMotionValueEvent(scrollYProgress, "change", (latest) => {
@@ -310,36 +322,20 @@ export default function ScrollWalkthrough({ onTrySample }) {
     setActiveIndex(nextIdx);
   });
 
-  const updateOffset = useCallback(() => {
-    if (typeof window === "undefined" || window.innerWidth < 1024) {
-      setTargetY(0);
+  const handleStepClick = useCallback((idx) => {
+    setActiveIndex(idx);
+    if (typeof window === "undefined") return;
+    if (window.innerWidth >= 1024 && runwayRef.current) {
+      const rect = runwayRef.current.getBoundingClientRect();
+      const runwayTop = rect.top + window.scrollY;
+      const scrollable = Math.max(0, runwayRef.current.offsetHeight - window.innerHeight * 0.7);
+      const targetProgress = (idx + 0.15) / STEPS.length;
+      const targetScrollY = runwayTop - window.innerHeight * 0.12 + targetProgress * scrollable;
+      window.scrollTo({ top: Math.max(0, targetScrollY), behavior: reducedMotion ? "auto" : "smooth" });
       return;
     }
-    const gridEl = gridRef.current;
-    const stepEl = stepRefs.current[activeIndex];
-    const previewEl = previewRef.current;
-    if (!gridEl || !stepEl || !previewEl) return;
-
-    const stepCenter = stepEl.offsetTop + stepEl.offsetHeight / 2;
-    const idealY = stepCenter - previewEl.offsetHeight / 2;
-    const maxY = Math.max(0, gridEl.offsetHeight - previewEl.offsetHeight);
-    setTargetY(Math.max(0, Math.min(maxY, idealY)));
-  }, [activeIndex]);
-
-  useEffect(() => {
-    updateOffset();
-    const timer = setTimeout(updateOffset, 60);
-    window.addEventListener("resize", updateOffset);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener("resize", updateOffset);
-    };
-  }, [updateOffset]);
-
-  const handleStepClick = (idx) => {
-    setActiveIndex(idx);
-    stepRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "center" });
-  };
+    stepRefs.current[idx]?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+  }, [reducedMotion]);
 
   return (
     <section className="border-t border-white/10 py-16 lg:py-24">
@@ -352,68 +348,60 @@ export default function ScrollWalkthrough({ onTrySample }) {
           See how an ASIN turns into strategy
         </h2>
         <p className="mt-2 max-w-xl text-sm text-slate-400">
-          Scroll through the 4 stages below to preview what happens after you hit Analyze.
+          Scroll steadily through the 4 stages below — each step pauses in view so you can explore the live preview.
         </p>
       </div>
 
-      <div ref={gridRef} className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
-        <div className="relative pl-5 lg:col-span-5">
-          <div
-            aria-hidden="true"
-            className="absolute bottom-2 left-1 top-2 w-0.5 overflow-hidden rounded-full bg-white/10"
-          >
-            <motion.div
-              style={{ scaleY: scrollYProgress }}
-              className="h-full w-full origin-top bg-gradient-to-b from-sky-400 via-cyan-300 to-emerald-400"
-            />
-          </div>
-
-          <div className="space-y-8 pb-6">
-            {STEPS.map((step, idx) => (
-              <StepCard
-                key={step.num}
-                step={step}
-                index={idx}
-                activeIndex={activeIndex}
-                onActivate={handleStepClick}
-                buttonRef={(el) => {
-                  stepRefs.current[idx] = el;
-                }}
+      <div ref={runwayRef} className="lg:min-h-[250vh]">
+        <div className="grid grid-cols-1 items-center gap-8 lg:sticky lg:top-24 lg:grid-cols-12">
+          <div className="relative pl-5 lg:col-span-5">
+            <div
+              aria-hidden="true"
+              className="absolute bottom-2 left-1 top-2 w-0.5 overflow-hidden rounded-full bg-white/10"
+            >
+              <motion.div
+                style={{ scaleY: scrollYProgress }}
+                className="h-full w-full origin-top bg-gradient-to-b from-sky-400 via-cyan-300 to-emerald-400"
               />
-            ))}
-          </div>
-        </div>
+            </div>
 
-        <div className="lg:col-span-7">
-          <motion.div
-            ref={previewRef}
-            animate={{ y: targetY }}
-            transition={
-              reducedMotion
-                ? { duration: 0 }
-                : { type: "spring", stiffness: 210, damping: 28, mass: 0.9 }
-            }
-          >
+            <div className="space-y-4">
+              {STEPS.map((step, idx) => (
+                <StepCard
+                  key={step.num}
+                  step={step}
+                  index={idx}
+                  activeIndex={activeIndex}
+                  onActivate={handleStepClick}
+                  buttonRef={(el) => {
+                    stepRefs.current[idx] = el;
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7">
             <SpotlightCard className="p-5 sm:p-6">
-            <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
-              <div className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-rose-400/70" />
-                <span className="h-2.5 w-2.5 rounded-full bg-amber-400/70" />
-                <span className="h-2.5 w-2.5 rounded-full bg-emerald-400/70" />
-                <span className="ml-2 font-mono text-[11px] text-slate-400">
-                  compete-ai / preview
+              <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
+                <div className="flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-full bg-rose-400/70" />
+                  <span className="h-2.5 w-2.5 rounded-full bg-amber-400/70" />
+                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-400/70" />
+                  <span className="ml-2 font-mono text-[11px] text-slate-400">
+                    compete-ai / preview
+                  </span>
+                </div>
+                <span className="rounded-md bg-white/5 px-2 py-0.5 font-mono text-[11px] tabular-nums text-sky-300">
+                  Step {activeIndex + 1} / {STEPS.length}
                 </span>
               </div>
-              <span className="rounded-md bg-white/5 px-2 py-0.5 font-mono text-[11px] tabular-nums text-sky-300">
-                Step {activeIndex + 1} / {STEPS.length}
-              </span>
-            </div>
 
-            <div className="min-h-[250px]">
-              <PreviewStage activeIndex={activeIndex} onTrySample={onTrySample} />
-            </div>
-          </SpotlightCard>
-          </motion.div>
+              <div className="min-h-[260px]">
+                <PreviewStage activeIndex={activeIndex} onTrySample={onTrySample} />
+              </div>
+            </SpotlightCard>
+          </div>
         </div>
       </div>
     </section>
