@@ -2,11 +2,12 @@ import asyncio
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-import hmac
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from typing import Literal
@@ -19,8 +20,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+import requests
 
 from compete_ai.db import Database, resolve_db_path
+from compete_ai.llm import GeminiDailyLimitError
 from compete_ai.oxylabs_client import (
     ALLOWED_DOMAINS,
     ASIN_PATTERN,
@@ -60,8 +63,10 @@ JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 JOB_TTL_SECONDS = 900
 MAX_JOBS_IN_MEMORY = 100
 MAX_CONCURRENT_JOBS = 3
+MAX_BODY_BYTES = 4096
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "5"))
-RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "25"))
+RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "30"))
+DAILY_ANALYSIS_LIMIT = int(os.getenv("DAILY_ANALYSIS_LIMIT", "100"))
 
 
 def _is_ip_or_local_host(host: str) -> bool:
@@ -272,7 +277,7 @@ class JobManager:
 
 
 class SlidingWindowRateLimiter:
-    def __init__(self, per_minute: int = 5, per_hour: int = 25):
+    def __init__(self, per_minute: int = 5, per_hour: int = 30):
         self.per_minute = per_minute
         self.per_hour = per_hour
         self._lock = threading.Lock()
@@ -285,12 +290,114 @@ class SlidingWindowRateLimiter:
             while q and (now - q[0]) > 3600:
                 q.popleft()
             minute_hits = sum(1 for t in q if (now - t) <= 60)
-            if minute_hits >= self.per_minute or len(q) >= self.per_hour:
+            if minute_hits >= self.per_minute:
+                oldest_min = next((t for t in q if (now - t) <= 60), now)
+                retry_after = max(1, int(60 - (now - oldest_min)))
                 raise HTTPException(
                     status_code=429,
                     detail="Rate limit exceeded for live scrapes. Please wait before starting another analysis.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            if len(q) >= self.per_hour:
+                retry_after = max(1, int(3600 - (now - q[0])))
+                raise HTTPException(
+                    status_code=429,
+                    detail="Hourly rate limit exceeded for live scrapes. Please wait before starting another analysis.",
+                    headers={"Retry-After": str(retry_after)},
                 )
             q.append(now)
+
+
+class UpstashRateLimiter:
+    def __init__(self, rest_url: str, rest_token: str, per_minute: int = 5, per_hour: int = 30):
+        self.rest_url = rest_url.rstrip("/")
+        self.rest_token = rest_token
+        self.per_minute = per_minute
+        self.per_hour = per_hour
+
+    def _incr_key(self, key: str, ttl: int) -> int:
+        resp = requests.post(
+            f"{self.rest_url}/pipeline",
+            headers={"Authorization": f"Bearer {self.rest_token}"},
+            json=[["INCR", key], ["EXPIRE", key, str(ttl), "NX"]],
+            timeout=5,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return int(data[0]["result"])
+
+    def check(self, key: str) -> None:
+        try:
+            min_count = self._incr_key(f"rl:min:{key}", 60)
+            if min_count > self.per_minute:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded for live scrapes.",
+                    headers={"Retry-After": "60"},
+                )
+            hr_count = self._incr_key(f"rl:hr:{key}", 3600)
+            if hr_count > self.per_hour:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Hourly rate limit exceeded for live scrapes.",
+                    headers={"Retry-After": "3600"},
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Rate limiter unavailable.") from exc
+
+
+class DailyAnalysisCap:
+    def __init__(self, limit: int = 100, rest_url: str = "", rest_token: str = ""):
+        self.limit = limit
+        self.rest_url = rest_url.rstrip("/")
+        self.rest_token = rest_token
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def check_and_increment(self) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.rest_url and self.rest_token:
+            try:
+                resp = requests.post(
+                    f"{self.rest_url}/pipeline",
+                    headers={"Authorization": f"Bearer {self.rest_token}"},
+                    json=[["INCR", f"daily:analysis:{today}"], ["EXPIRE", f"daily:analysis:{today}", "86400", "NX"]],
+                    timeout=5,
+                )
+                resp.raise_for_status()
+                count = int(resp.json()[0]["result"])
+                if count > self.limit:
+                    raise HTTPException(status_code=503, detail="Daily analysis capacity reached.")
+                return
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail="Daily quota service unavailable.") from exc
+
+        with self._lock:
+            count = self._counts.get(today, 0)
+            if count >= self.limit:
+                raise HTTPException(status_code=503, detail="Daily analysis capacity reached.")
+            self._counts[today] = count + 1
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first_hop = xff.split(",")[0].strip()
+        try:
+            return str(ipaddress.ip_address(first_hop.strip("[]")))
+        except ValueError:
+            pass
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _is_production() -> bool:
+    return os.getenv("ENV", "").strip().lower() == "production"
 
 
 def _get_allowed_origins() -> list[str]:
@@ -301,9 +408,11 @@ def _get_allowed_origins() -> list[str]:
 
 def _verify_app_token(x_api_key: str | None = Header(default=None)) -> None:
     expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
+    if _is_production() and not expected:
+        raise HTTPException(status_code=503, detail="Service access control is not configured.")
     if not expected:
         return
-    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid or missing access token.")
 
 
@@ -312,6 +421,8 @@ def _is_vercel() -> bool:
 
 
 def _map_upstream_error(exc: Exception) -> tuple[int, str]:
+    if isinstance(exc, GeminiDailyLimitError):
+        return 503, "Daily AI analysis limit reached. Please try again tomorrow."
     msg = str(exc)
     if "401" in msg or "Unauthorized" in msg or "API_KEY_INVALID" in msg:
         return 401, "API authentication failed (401). Check OXYLABS_API_KEY and GEMINI_API_KEY in .env."
@@ -325,12 +436,40 @@ def _map_upstream_error(exc: Exception) -> tuple[int, str]:
 def create_app(db_path: str | None = None) -> FastAPI:
     resolved_db_path = resolve_db_path(db_path)
     app = FastAPI(title="Compete AI API", version="0.1.0")
+    upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+    upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    per_min = int(os.getenv("RATE_LIMIT_PER_MIN", str(RATE_LIMIT_PER_MIN)))
+    per_hr = int(os.getenv("RATE_LIMIT_PER_HOUR", str(RATE_LIMIT_PER_HOUR)))
+    daily_limit = int(os.getenv("DAILY_ANALYSIS_LIMIT", str(DAILY_ANALYSIS_LIMIT)))
+
     app.state.db_path = resolved_db_path
     app.state.jobs = JobManager()
-    app.state.rate_limiter = SlidingWindowRateLimiter(
-        per_minute=RATE_LIMIT_PER_MIN,
-        per_hour=RATE_LIMIT_PER_HOUR,
+    app.state.uses_redis = bool(upstash_url and upstash_token)
+    app.state.rate_limiter = (
+        UpstashRateLimiter(upstash_url, upstash_token, per_minute=per_min, per_hour=per_hr)
+        if app.state.uses_redis
+        else SlidingWindowRateLimiter(per_minute=per_min, per_hour=per_hr)
     )
+    app.state.daily_cap = DailyAnalysisCap(
+        limit=daily_limit,
+        rest_url=upstash_url if app.state.uses_redis else "",
+        rest_token=upstash_token if app.state.uses_redis else "",
+    )
+
+    @app.middleware("http")
+    async def enforce_body_size_limit(request: Request, call_next):
+        if request.method in ("POST", "PUT", "PATCH"):
+            content_length = request.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > MAX_BODY_BYTES:
+                        return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+            body = await request.body()
+            if len(body) > MAX_BODY_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -385,8 +524,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     detail="Please wait 60s before forcing a live refresh for this ASIN.",
                 )
 
-        client_ip = request.client.host if request.client else "unknown"
+        if _is_production() and not app.state.uses_redis:
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed rate limiter is required in production.",
+            )
+
+        client_ip = _get_client_ip(request)
         app.state.rate_limiter.check(client_ip)
+        app.state.daily_cap.check_and_increment()
 
         if _is_vercel():
             try:

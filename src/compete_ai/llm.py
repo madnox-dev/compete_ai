@@ -1,6 +1,8 @@
+from datetime import datetime, timezone
 import json
 import os
 import re
+import threading
 from typing import List, Optional
 
 from dotenv import load_dotenv
@@ -14,6 +16,22 @@ from compete_ai.db import Database
 load_dotenv()
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+_GEMINI_DAILY_LOCK = threading.Lock()
+_GEMINI_DAILY_COUNTS: dict[str, int] = {}
+
+
+class GeminiDailyLimitError(Exception):
+    """Raised when the daily Gemini API call cap is reached."""
+
+
+def _check_and_increment_gemini_daily_limit() -> None:
+    limit = int(os.getenv("GEMINI_DAILY_LIMIT", "100"))
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _GEMINI_DAILY_LOCK:
+        count = _GEMINI_DAILY_COUNTS.get(today, 0)
+        if count >= limit:
+            raise GeminiDailyLimitError("Daily Gemini analysis limit reached.")
+        _GEMINI_DAILY_COUNTS[today] = count + 1
 
 
 class CompetitorInsights(BaseModel):
@@ -193,9 +211,14 @@ def analyze_competitors(
         partial_variables={"format_instructions": parser.get_format_instructions()},
     )
 
+    _check_and_increment_gemini_daily_limit()
+
     llm = ChatGoogleGenerativeAI(
         model=model_name,
         google_api_key=api_key,
+        max_output_tokens=1024,
+        timeout=30,
+        max_retries=1,
     )
 
     chain = prompt | llm | parser

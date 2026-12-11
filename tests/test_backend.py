@@ -298,6 +298,126 @@ def test_vercel_serverless_db_path_and_inline_analyze(tmp_path, monkeypatch):
         mock_run.assert_called_once()
 
 
+def test_phase2_access_control_rate_limits_and_cost_caps(tmp_path, monkeypatch):
+    from compete_ai.llm import GeminiDailyLimitError, _GEMINI_DAILY_COUNTS, _check_and_increment_gemini_daily_limit
+
+    monkeypatch.setenv("FRONTEND_ORIGIN", "https://allowed.example")
+    monkeypatch.setenv("RATE_LIMIT_PER_MIN", "2")
+    monkeypatch.setenv("RATE_LIMIT_PER_HOUR", "5")
+    monkeypatch.setenv("DAILY_ANALYSIS_LIMIT", "3")
+    monkeypatch.delenv("UPSTASH_REDIS_REST_URL", raising=False)
+    monkeypatch.delenv("UPSTASH_REDIS_REST_TOKEN", raising=False)
+
+    # Production without APP_ACCESS_TOKEN refuses /api/analyze (503); /api/health stays public
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("OXYLABS_API_KEY", "secret-oxy-key-123")
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gem-key-456")
+
+    prod_app = create_app(db_path=str(tmp_path / "prod.json"))
+    prod_client = TestClient(prod_app)
+
+    health_res = prod_client.get("/api/health")
+    assert health_res.status_code == 200
+    assert health_res.json()["oxylabs_configured"] is True
+    assert "secret-oxy-key-123" not in health_res.text
+    assert "secret-gem-key-456" not in health_res.text
+
+    assert prod_client.post("/api/analyze", json={"asin": "B0HJ255RGS"}).status_code == 503
+
+    # Production with APP_ACCESS_TOKEN but without Redis fails closed (503)
+    monkeypatch.setenv("APP_ACCESS_TOKEN", "prod-token-xyz")
+    assert prod_client.post("/api/analyze", json={"asin": "B0HJ255RGS"}).status_code == 401
+    assert prod_client.post(
+        "/api/analyze",
+        json={"asin": "B0HJ255RGS"},
+        headers={"X-API-Key": "wrong-token"},
+    ).status_code == 401
+    assert prod_client.post(
+        "/api/analyze",
+        json={"asin": "B0HJ255RGS"},
+        headers={"X-API-Key": "prod-token-xyz"},
+    ).status_code == 503
+
+    # CORS allowed vs disallowed origin
+    ok_cors = prod_client.options(
+        "/api/health",
+        headers={"Origin": "https://allowed.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert ok_cors.headers.get("access-control-allow-origin") == "https://allowed.example"
+    bad_cors = prod_client.options(
+        "/api/health",
+        headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert "access-control-allow-origin" not in bad_cors.headers
+
+    # Local dev mode: rate limit 429 with Retry-After, x-forwarded-for, daily cap 503, body > 4KB 413
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    dev_app = create_app(db_path=str(tmp_path / "dev.json"))
+    dev_client = TestClient(dev_app)
+
+    # Request supplying an api_key field is rejected by extra="forbid"
+    assert dev_client.post("/api/analyze", json={"asin": "B0HJ255RGS", "api_key": "user_key"}).status_code == 422
+
+    # Body over 4 KB rejected
+    oversized_body = {"asin": "B0HJ255RGS", "geo_location": "A" * 5000}
+    assert dev_client.post("/api/analyze", json=oversized_body).status_code == 413
+
+    fake_bundle = {
+        "product": {"asin": "B0HJ255RGS", "amazon_domain": "in"},
+        "competitors": [],
+        "metrics": {},
+        "analysis": {},
+        "cached": False,
+    }
+    monkeypatch.setenv("VERCEL", "1")
+    with patch("compete_ai.api.run_full_analysis", return_value=fake_bundle):
+        r1 = dev_client.post(
+            "/api/analyze",
+            json={"asin": "B0HJ255RGS", "domain": "in"},
+            headers={"x-forwarded-for": "203.0.113.10, 10.0.0.1"},
+        )
+        r2 = dev_client.post(
+            "/api/analyze",
+            json={"asin": "B0HJ255RGS", "domain": "in"},
+            headers={"x-forwarded-for": "203.0.113.10, 10.0.0.1"},
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+
+        # 3rd request from same IP within 1 minute hits 429 with Retry-After
+        r3 = dev_client.post(
+            "/api/analyze",
+            json={"asin": "B0HJ255RGS", "domain": "in"},
+            headers={"x-forwarded-for": "203.0.113.10"},
+        )
+        assert r3.status_code == 429
+        assert int(r3.headers["retry-after"]) >= 1
+
+        # Different IP succeeds for 3rd global daily call, 4th hits DAILY_ANALYSIS_LIMIT=3 (503)
+        r4 = dev_client.post(
+            "/api/analyze",
+            json={"asin": "B0HJ255RGS", "domain": "in"},
+            headers={"x-forwarded-for": "203.0.113.20"},
+        )
+        assert r4.status_code == 200
+        r5 = dev_client.post(
+            "/api/analyze",
+            json={"asin": "B0HJ255RGS", "domain": "in"},
+            headers={"x-forwarded-for": "203.0.113.30"},
+        )
+        assert r5.status_code == 503
+
+    # Gemini daily limit
+    _GEMINI_DAILY_COUNTS.clear()
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "1")
+    _check_and_increment_gemini_daily_limit()
+    with pytest.raises(GeminiDailyLimitError):
+        _check_and_increment_gemini_daily_limit()
+    _GEMINI_DAILY_COUNTS.clear()
+
+
 def test_phase1_input_validation_and_ssrf_protections(tmp_path, monkeypatch):
     monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
     app = create_app(db_path=str(tmp_path / "p1.json"))
