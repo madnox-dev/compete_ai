@@ -1,10 +1,35 @@
 from datetime import datetime, timezone
+import json
+import logging
 import os
+import re
 import threading
 from tinydb import TinyDB, Query
 
+logger = logging.getLogger(__name__)
 _DB_REGISTRY: dict[str, tuple[threading.RLock, TinyDB]] = {}
 _REGISTRY_LOCK = threading.Lock()
+_ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
+
+
+def _ensure_valid_json_file(resolved: str) -> None:
+    if not os.path.exists(resolved):
+        return
+    try:
+        content = ""
+        with open(resolved, "r", encoding="utf-8") as fh:
+            content = fh.read().strip()
+        if not content:
+            with open(resolved, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            return
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("DB root must be JSON object")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        logger.warning("Recovering corrupt or empty TinyDB file.")
+        with open(resolved, "w", encoding="utf-8") as fh:
+            fh.write("{}")
 
 
 def _get_lock_and_db(db_path: str) -> tuple[threading.RLock, TinyDB]:
@@ -13,6 +38,7 @@ def _get_lock_and_db(db_path: str) -> tuple[threading.RLock, TinyDB]:
         entry = _DB_REGISTRY.get(resolved)
         if entry is None:
             lock = threading.RLock()
+            _ensure_valid_json_file(resolved)
             db = TinyDB(resolved)
             entry = (lock, db)
             _DB_REGISTRY[resolved] = entry
@@ -67,12 +93,31 @@ class Database:
     def insert_product(self, product_data: dict):
         return self.upsert_product(product_data)
 
+    def _prune_table_locked(self, table) -> None:
+        limit = max(10, int(os.getenv("MAX_DB_RECORDS", "200")))
+        rows = table.all()
+        if len(rows) <= limit:
+            return
+        rows.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "")
+        to_remove = [r.doc_id for r in rows[: len(rows) - limit]]
+        if to_remove:
+            table.remove(doc_ids=to_remove)
+
     def upsert_product(self, product_data: dict):
+        if not isinstance(product_data, dict):
+            raise ValueError("Product record must be a dict.")
         record = dict(product_data)
         now = datetime.now(timezone.utc).isoformat()
-        asin = record.get("asin")
-        domain = record.get("amazon_domain") or "com"
+        raw_asin = str(record.get("asin") or "").strip().upper()
+        if not _ASIN_RE.match(raw_asin):
+            raise ValueError("Product record must include a valid 10-character ASIN.")
+        asin = raw_asin
+        record["asin"] = asin
+        domain = str(record.get("amazon_domain") or "com").strip().lower()
         parent_asin = record.get("parent_asin")
+        if parent_asin:
+            parent_asin = str(parent_asin).strip().upper()
+            record["parent_asin"] = parent_asin
 
         record["amazon_domain"] = domain
         record["updated_at"] = now
@@ -92,14 +137,16 @@ class Database:
                     & ((~q.parent_asin.exists()) | (q.parent_asin == None))  # noqa: E711
                 )
 
-            existing = self.products.get(cond) if asin else None
+            existing = self.products.get(cond)
             if existing:
                 record.setdefault("created_at", existing.get("created_at", now))
                 self.products.update(record, doc_ids=[existing.doc_id])
                 return existing.doc_id
 
             record.setdefault("created_at", now)
-            return self.products.insert(record)
+            doc_id = self.products.insert(record)
+            self._prune_table_locked(self.products)
+            return doc_id
 
     def get_product(self, asin: str, domain: str | None = None):
         q = Query()
@@ -163,7 +210,9 @@ class Database:
                 self.analyses.update(payload, doc_ids=[existing.doc_id])
                 return existing.doc_id
             payload["created_at"] = now
-            return self.analyses.insert(payload)
+            doc_id = self.analyses.insert(payload)
+            self._prune_table_locked(self.analyses)
+            return doc_id
 
     def get_analysis(self, asin: str, domain: str | None = None) -> dict | None:
         q = Query()
