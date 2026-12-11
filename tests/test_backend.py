@@ -570,3 +570,31 @@ def test_phase1_input_validation_and_ssrf_protections(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         validate_category_id("electronics;drop")
     assert client.get("/api/jobs/not-a-valid-job-id").status_code == 422
+
+
+def test_timeout_mapping_and_partial_search_resilience():
+    import requests
+    from compete_ai.api import _map_upstream_error
+    from compete_ai.oxylabs_client import search_competitors
+
+    status, msg = _map_upstream_error(requests.RequestException("Oxylabs Web API request timed out or failed to connect."))
+    assert status == 504
+    assert "timed out" in msg.lower()
+
+    calls = 0
+
+    def _flaky_post_query(payload, endpoint="amazon/search"):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "results": [
+                    {"content": {"results": {"organic": [{"asin": "B0COMP0001", "title": "Rival 1", "price": 19.99, "rating": 4.4}]}}}
+                ]
+            }
+        raise requests.RequestException("Oxylabs Web API request timed out or failed to connect.")
+
+    with patch("compete_ai.oxylabs_client.post_query", side_effect=_flaky_post_query):
+        found = search_competitors("Echo Dot", domain="com", pages=1, exclude_asin="B09B8V1LZ3")
+        assert len(found) == 1
+        assert found[0]["asin"] == "B0COMP0001"

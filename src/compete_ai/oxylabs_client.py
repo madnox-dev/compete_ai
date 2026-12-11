@@ -363,7 +363,23 @@ def search_competitors(
                 payload["category_id"] = valid_cat_id
 
             calls_made += 1
-            content = extract_content(post_query(payload, endpoint="amazon/search"))
+            try:
+                content = extract_content(post_query(payload, endpoint="amazon/search"))
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (401, 402):
+                    raise
+                if results:
+                    break
+                if sort_by == strategies[-1] and page == bounded_pages:
+                    raise
+                continue
+            except Exception:
+                if results:
+                    break
+                if sort_by == strategies[-1] and page == bounded_pages:
+                    raise
+                continue
             items = extract_search_results(content)
 
             for item in items:

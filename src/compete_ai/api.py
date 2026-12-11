@@ -448,6 +448,8 @@ def _map_upstream_error(exc: Exception) -> tuple[int, str]:
         return 429, "Upstream API quota or rate limit exceeded. Please wait or check your Oxylabs/Gemini balance."
     if "NOT_FOUND" in msg or "404" in msg:
         return 404, "Requested resource or Gemini model was not found (404). Check GEMINI_MODEL or ASIN/domain."
+    if isinstance(exc, TimeoutError) or "timed out" in msg.lower():
+        return 504, "Upstream scraping or AI request timed out. Please try again."
     return 502, "Failed to complete scraping or AI analysis. Please try again."
 
 
@@ -624,6 +626,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception as exc:
                 status_code, safe_msg = _map_upstream_error(exc)
+                logger.error("Analysis failed (%s): %s", status_code, type(exc).__name__)
                 raise HTTPException(status_code=status_code, detail=safe_msg) from exc
 
         job, deduplicated = app.state.jobs.submit_or_reuse(payload, app.state.db_path)
