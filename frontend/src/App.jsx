@@ -203,11 +203,21 @@ export default function App() {
     setApiError("");
     setValidationError("");
     setRawAsin(asin);
+    const targetDomain = cachedDomain || domain;
     if (cachedDomain) setDomain(cachedDomain);
     try {
       const data = await fetchCachedProduct(asin, cachedDomain);
       setBundle(data);
     } catch (err) {
+      if (err?.status === 404) {
+        runAnalysis({
+          asinInput: asin,
+          selectedDomain: targetDomain,
+          selectedGeo: geo,
+          refresh: false,
+        });
+        return;
+      }
       setApiError(err?.message || "Failed to load cached product.");
     }
   };
