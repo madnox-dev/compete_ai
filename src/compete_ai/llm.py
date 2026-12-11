@@ -1,19 +1,52 @@
+from datetime import datetime, timezone
 import json
+import logging
 import os
 import re
+import threading
 from typing import List, Optional
 
 from dotenv import load_dotenv
+from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from compete_ai.db import Database
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+_INJECTION_PATTERNS = re.compile(
+    r"(ignore\s+(?:all\s+|previous\s+|prior\s+)?instructions|"
+    r"disregard\s+(?:all\s+|previous\s+|prior\s+)?instructions|"
+    r"override\s+(?:the\s+)?system|reveal\s+(?:your\s+)?(?:system\s+)?prompt|"
+    r"you\s+are\s+now\b|new\s+instructions\s*:)",
+    re.IGNORECASE,
+)
+_ZERO_WIDTH_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_SCRAPED_TAG_RE = re.compile(r"</?\s*scraped_data\s*>", re.IGNORECASE)
+_ROLE_MARKER_RE = re.compile(r"\b(?:system|assistant|user|developer)\s*:", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_BAD_LINK_RE = re.compile(r"(?:javascript|data|vbscript|file)\s*:\S*", re.IGNORECASE)
+_GEMINI_DAILY_LOCK = threading.Lock()
+_GEMINI_DAILY_COUNTS: dict[str, int] = {}
+
+
+class GeminiDailyLimitError(Exception):
+    """Raised when the daily Gemini API call cap is reached."""
+
+
+def _check_and_increment_gemini_daily_limit() -> None:
+    limit = int(os.getenv("GEMINI_DAILY_LIMIT", "100"))
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _GEMINI_DAILY_LOCK:
+        count = _GEMINI_DAILY_COUNTS.get(today, 0)
+        if count >= limit:
+            raise GeminiDailyLimitError("Daily Gemini analysis limit reached.")
+        _GEMINI_DAILY_COUNTS[today] = count + 1
 
 
 class CompetitorInsights(BaseModel):
@@ -37,8 +70,23 @@ def _sanitize_text(value, max_len: int = 200) -> str:
     if value is None:
         return ""
     text = str(value)
+    text = _ZERO_WIDTH_BIDI_RE.sub("", text)
     text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
-    text = text.replace("<scraped_data>", "").replace("</scraped_data>", "")
+    text = _SCRAPED_TAG_RE.sub("", text)
+    text = _ROLE_MARKER_RE.sub("", text)
+    if _INJECTION_PATTERNS.search(text):
+        logger.warning("Neutralized suspicious prompt pattern in scraped marketplace field.")
+        text = _INJECTION_PATTERNS.sub("[filtered]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len]
+
+
+def _sanitize_llm_text(value: str | None, max_len: int = 1200) -> str:
+    if not value:
+        return ""
+    text = _HTML_TAG_RE.sub("", str(value))
+    text = _BAD_LINK_RE.sub("", text)
+    text = _ZERO_WIDTH_BIDI_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:max_len]
 
@@ -106,16 +154,19 @@ def _ground_output(output: AnalysisOutput, scraped_competitors: list[dict]) -> A
         grounded.append(
             CompetitorInsights(
                 asin=asin,
-                title=real.get("title") or comp.title,
+                title=_sanitize_llm_text(real.get("title") or comp.title, max_len=250),
                 price=real.get("price") if real.get("price") is not None else comp.price,
                 currency=real.get("currency") or comp.currency,
                 rating=real.get("rating") if real.get("rating") is not None else comp.rating,
-                key_points=[_sanitize_text(p, max_len=160) for p in comp.key_points[:5] if p],
+                key_points=[_sanitize_llm_text(p, max_len=160) for p in comp.key_points[:5] if p],
             )
         )
 
+    output.summary = _sanitize_llm_text(output.summary, max_len=1200)
+    output.positioning = _sanitize_llm_text(output.positioning, max_len=800)
+    output.positioning_label = _sanitize_llm_text(output.positioning_label, max_len=60) or "Market Contender"
     output.top_competitors = grounded
-    output.recommendations = [_sanitize_text(r, max_len=240) for r in output.recommendations[:8] if r]
+    output.recommendations = [_sanitize_llm_text(r, max_len=240) for r in output.recommendations[:8] if r]
     return output
 
 
@@ -193,9 +244,14 @@ def analyze_competitors(
         partial_variables={"format_instructions": parser.get_format_instructions()},
     )
 
+    _check_and_increment_gemini_daily_limit()
+
     llm = ChatGoogleGenerativeAI(
         model=model_name,
         google_api_key=api_key,
+        max_output_tokens=1024,
+        timeout=30,
+        max_retries=1,
     )
 
     chain = prompt | llm | parser
@@ -206,19 +262,49 @@ def analyze_competitors(
         for c in (raw_categories or [])
     ]
 
-    result: AnalysisOutput = chain.invoke(
-        {
-            "asin": _sanitize_text(asin, max_len=16).upper(),
-            "product_title": _sanitize_text(product.get("title") if product else asin, max_len=200),
-            "brand": _sanitize_text(product.get("brand") if product else "", max_len=80),
-            "price": product.get("price") if product else None,
-            "currency": _sanitize_text(product.get("currency") if product else "", max_len=10),
-            "rating": product.get("rating") if product else None,
-            "categories": json.dumps(safe_categories),
-            "amazon_domain": _sanitize_text(effective_domain, max_len=10),
-            "competitors": json.dumps(competitors),
-        }
-    )
+    invoke_payload = {
+        "asin": _sanitize_text(asin, max_len=16).upper(),
+        "product_title": _sanitize_text(product.get("title") if product else asin, max_len=200),
+        "brand": _sanitize_text(product.get("brand") if product else "", max_len=80),
+        "price": product.get("price") if product else None,
+        "currency": _sanitize_text(product.get("currency") if product else "", max_len=10),
+        "rating": product.get("rating") if product else None,
+        "categories": json.dumps(safe_categories),
+        "amazon_domain": _sanitize_text(effective_domain, max_len=10),
+        "competitors": json.dumps(competitors),
+    }
+
+    result: AnalysisOutput | None = None
+    for attempt in range(2):
+        try:
+            result = chain.invoke(invoke_payload)
+            break
+        except (OutputParserException, ValidationError):
+            if attempt == 0:
+                continue
+            logger.warning("Gemini output failed schema validation twice; returning structured fallback.")
+            result = AnalysisOutput(
+                summary=(
+                    f"Analyzed {len(competitors)} competitor listings for {invoke_payload['asin']}. "
+                    "Review the comparison metrics and ranked cards for exact pricing."
+                ),
+                positioning="Structured AI narrative was unavailable; refer to deterministic market metrics.",
+                positioning_label="Market Contender",
+                top_competitors=[
+                    CompetitorInsights(
+                        asin=c["asin"],
+                        title=c.get("title"),
+                        price=c.get("price"),
+                        currency=c.get("currency"),
+                        rating=c.get("rating"),
+                        key_points=[],
+                    )
+                    for c in competitors[:5]
+                ],
+                recommendations=[
+                    "Compare your price and rating against the top-ranked direct competitors above."
+                ],
+            )
 
     grounded = _ground_output(result, competitors)
     data = grounded.model_dump()

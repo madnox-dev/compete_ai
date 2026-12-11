@@ -2,10 +2,13 @@ import asyncio
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-import hmac
+from datetime import datetime, timezone
+import ipaddress
 import json
+import logging
 import os
 import re
+import secrets
 import threading
 import time
 from typing import Literal
@@ -14,11 +17,14 @@ import uuid
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query as FastAPIQuery, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+import requests
 
 from compete_ai.db import Database, resolve_db_path
+from compete_ai.llm import GeminiDailyLimitError
 from compete_ai.oxylabs_client import (
     ALLOWED_DOMAINS,
     ASIN_PATTERN,
@@ -53,29 +59,55 @@ AMAZON_URL_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 AMAZON_ASIN_IN_PATH_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 JOB_TTL_SECONDS = 900
 MAX_JOBS_IN_MEMORY = 100
 MAX_CONCURRENT_JOBS = 3
+MAX_BODY_BYTES = 4096
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "5"))
-RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "25"))
+RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "30"))
+DAILY_ANALYSIS_LIMIT = int(os.getenv("DAILY_ANALYSIS_LIMIT", "100"))
+
+
+def _is_ip_or_local_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h == "localhost" or h.endswith(".localhost") or h.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(h.strip("[]"))
+        return True
+    except ValueError:
+        return False
 
 
 def extract_asin_input(raw_value: str) -> tuple[str, str | None]:
-    """Accept a 10-char ASIN or an official Amazon product URL; reject other URLs."""
+    """Accept a 10-char ASIN or an official https:// Amazon product URL; reject all other URLs."""
     text = (raw_value or "").strip()
-    if not text:
-        raise ValueError("ASIN or Amazon product URL is required.")
+    if not text or len(text) > 500:
+        raise ValueError("Invalid ASIN or Amazon URL.")
 
-    if text.lower().startswith(("http://", "https://")) or "/" in text or "." in text:
-        candidate_url = text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
-        parsed = urlparse(candidate_url)
-        host = (parsed.hostname or "").lower()
-        if not AMAZON_URL_HOST_RE.match(host):
-            raise ValueError("Only official Amazon product URLs or 10-character ASINs are allowed.")
+    if ":" in text or "/" in text or "." in text:
+        if not text.lower().startswith("https://"):
+            raise ValueError("Only https Amazon product URLs or 10-character ASINs are allowed.")
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("Only https Amazon product URLs are allowed.")
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            raise ValueError("Invalid URL format.")
+        try:
+            if parsed.port is not None:
+                raise ValueError("Non-standard ports are not allowed.")
+        except ValueError as exc:
+            raise ValueError("Invalid URL port.") from exc
+
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if _is_ip_or_local_host(host) or not AMAZON_URL_HOST_RE.match(host):
+            raise ValueError("Only official Amazon product URLs are allowed.")
+
         match = AMAZON_ASIN_IN_PATH_RE.search(parsed.path)
         if not match:
-            raise ValueError("Could not extract a valid 10-character ASIN from that Amazon URL.")
+            raise ValueError("Could not find a valid ASIN in that Amazon URL.")
         extracted_domain = host.split("amazon.", 1)[1]
         return match.group(1).upper(), extracted_domain
 
@@ -246,7 +278,7 @@ class JobManager:
 
 
 class SlidingWindowRateLimiter:
-    def __init__(self, per_minute: int = 5, per_hour: int = 25):
+    def __init__(self, per_minute: int = 5, per_hour: int = 30):
         self.per_minute = per_minute
         self.per_hour = per_hour
         self._lock = threading.Lock()
@@ -259,12 +291,131 @@ class SlidingWindowRateLimiter:
             while q and (now - q[0]) > 3600:
                 q.popleft()
             minute_hits = sum(1 for t in q if (now - t) <= 60)
-            if minute_hits >= self.per_minute or len(q) >= self.per_hour:
+            if minute_hits >= self.per_minute:
+                oldest_min = next((t for t in q if (now - t) <= 60), now)
+                retry_after = max(1, int(60 - (now - oldest_min)))
                 raise HTTPException(
                     status_code=429,
                     detail="Rate limit exceeded for live scrapes. Please wait before starting another analysis.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            if len(q) >= self.per_hour:
+                retry_after = max(1, int(3600 - (now - q[0])))
+                raise HTTPException(
+                    status_code=429,
+                    detail="Hourly rate limit exceeded for live scrapes. Please wait before starting another analysis.",
+                    headers={"Retry-After": str(retry_after)},
                 )
             q.append(now)
+
+
+class UpstashRateLimiter:
+    def __init__(self, rest_url: str, rest_token: str, per_minute: int = 5, per_hour: int = 30):
+        self.rest_url = rest_url.rstrip("/")
+        self.rest_token = rest_token
+        self.per_minute = per_minute
+        self.per_hour = per_hour
+
+    def _incr_key(self, key: str, ttl: int) -> int:
+        resp = requests.post(
+            f"{self.rest_url}/pipeline",
+            headers={"Authorization": f"Bearer {self.rest_token}"},
+            json=[["INCR", key], ["TTL", key]],
+            timeout=5,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        count = int(data[0]["result"])
+        current_ttl = int(data[1]["result"])
+        if count == 1 or current_ttl < 0:
+            requests.post(
+                f"{self.rest_url}/pipeline",
+                headers={"Authorization": f"Bearer {self.rest_token}"},
+                json=[["EXPIRE", key, ttl]],
+                timeout=5,
+            )
+        return count
+
+    def check(self, key: str) -> None:
+        try:
+            min_count = self._incr_key(f"rl:min:{key}", 60)
+            if min_count > self.per_minute:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded for live scrapes.",
+                    headers={"Retry-After": "60"},
+                )
+            hr_count = self._incr_key(f"rl:hr:{key}", 3600)
+            if hr_count > self.per_hour:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Hourly rate limit exceeded for live scrapes.",
+                    headers={"Retry-After": "3600"},
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Rate limiter unavailable.") from exc
+
+
+class DailyAnalysisCap:
+    def __init__(self, limit: int = 100, rest_url: str = "", rest_token: str = ""):
+        self.limit = limit
+        self.rest_url = rest_url.rstrip("/")
+        self.rest_token = rest_token
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def check_and_increment(self) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.rest_url and self.rest_token:
+            try:
+                resp = requests.post(
+                    f"{self.rest_url}/pipeline",
+                    headers={"Authorization": f"Bearer {self.rest_token}"},
+                    json=[["INCR", f"daily:analysis:{today}"], ["TTL", f"daily:analysis:{today}"]],
+                    timeout=5,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                count = int(data[0]["result"])
+                if count == 1 or int(data[1]["result"]) < 0:
+                    requests.post(
+                        f"{self.rest_url}/pipeline",
+                        headers={"Authorization": f"Bearer {self.rest_token}"},
+                        json=[["EXPIRE", f"daily:analysis:{today}", 86400]],
+                        timeout=5,
+                    )
+                if count > self.limit:
+                    raise HTTPException(status_code=503, detail="Daily analysis capacity reached.")
+                return
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail="Daily quota service unavailable.") from exc
+
+        with self._lock:
+            count = self._counts.get(today, 0)
+            if count >= self.limit:
+                raise HTTPException(status_code=503, detail="Daily analysis capacity reached.")
+            self._counts[today] = count + 1
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first_hop = xff.split(",")[0].strip()
+        try:
+            return str(ipaddress.ip_address(first_hop.strip("[]")))
+        except ValueError:
+            pass
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _is_production() -> bool:
+    return os.getenv("ENV", "").strip().lower() == "production"
 
 
 def _get_allowed_origins() -> list[str]:
@@ -275,9 +426,11 @@ def _get_allowed_origins() -> list[str]:
 
 def _verify_app_token(x_api_key: str | None = Header(default=None)) -> None:
     expected = os.getenv("APP_ACCESS_TOKEN", "").strip()
+    if _is_production() and not expected:
+        raise HTTPException(status_code=503, detail="Service access control is not configured.")
     if not expected:
         return
-    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid or missing access token.")
 
 
@@ -286,6 +439,8 @@ def _is_vercel() -> bool:
 
 
 def _map_upstream_error(exc: Exception) -> tuple[int, str]:
+    if isinstance(exc, GeminiDailyLimitError):
+        return 503, "Daily AI analysis limit reached. Please try again tomorrow."
     msg = str(exc)
     if "401" in msg or "Unauthorized" in msg or "API_KEY_INVALID" in msg:
         return 401, "API authentication failed (401). Check OXYLABS_API_KEY and GEMINI_API_KEY in .env."
@@ -296,15 +451,79 @@ def _map_upstream_error(exc: Exception) -> tuple[int, str]:
     return 502, "Failed to complete scraping or AI analysis. Please try again."
 
 
+logger = logging.getLogger(__name__)
+
+
+class _SecretRedactingFilter(logging.Filter):
+    _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        msg = self._BEARER_RE.sub(r"\1[REDACTED]", msg)
+        for env_key in (
+            "OXYLABS_API_KEY",
+            "GEMINI_API_KEY",
+            "APP_ACCESS_TOKEN",
+            "UPSTASH_REDIS_REST_TOKEN",
+        ):
+            val = os.getenv(env_key, "")
+            if val and len(val) >= 6 and val in msg:
+                msg = msg.replace(val, "[REDACTED]")
+        record.msg = msg
+        record.args = ()
+        return True
+
+
+if not any(isinstance(f, _SecretRedactingFilter) for f in logger.filters):
+    logger.addFilter(_SecretRedactingFilter())
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     resolved_db_path = resolve_db_path(db_path)
-    app = FastAPI(title="Compete AI API", version="0.1.0")
+    is_prod = _is_production()
+    app = FastAPI(
+        title="Compete AI API",
+        version="0.1.0",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+    )
+    upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').strip("'")
+    upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"').strip("'")
+    if upstash_token.lower().startswith("bearer "):
+        upstash_token = upstash_token[7:].strip()
+    per_min = int(os.getenv("RATE_LIMIT_PER_MIN", str(RATE_LIMIT_PER_MIN)))
+    per_hr = int(os.getenv("RATE_LIMIT_PER_HOUR", str(RATE_LIMIT_PER_HOUR)))
+    daily_limit = int(os.getenv("DAILY_ANALYSIS_LIMIT", str(DAILY_ANALYSIS_LIMIT)))
+
     app.state.db_path = resolved_db_path
     app.state.jobs = JobManager()
-    app.state.rate_limiter = SlidingWindowRateLimiter(
-        per_minute=RATE_LIMIT_PER_MIN,
-        per_hour=RATE_LIMIT_PER_HOUR,
+    app.state.uses_redis = bool(upstash_url and upstash_token)
+    app.state.rate_limiter = (
+        UpstashRateLimiter(upstash_url, upstash_token, per_minute=per_min, per_hour=per_hr)
+        if app.state.uses_redis
+        else SlidingWindowRateLimiter(per_minute=per_min, per_hour=per_hr)
     )
+    app.state.daily_cap = DailyAnalysisCap(
+        limit=daily_limit,
+        rest_url=upstash_url if app.state.uses_redis else "",
+        rest_token=upstash_token if app.state.uses_redis else "",
+    )
+
+    @app.middleware("http")
+    async def enforce_body_size_limit(request: Request, call_next):
+        if request.method in ("POST", "PUT", "PATCH"):
+            content_length = request.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > MAX_BODY_BYTES:
+                        return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+            body = await request.body()
+            if len(body) > MAX_BODY_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "Request body too large."})
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -313,6 +532,29 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "X-API-Key"],
     )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": "Invalid request parameters."})
+
+    @app.exception_handler(Exception)
+    async def global_exception_handler(_request: Request, exc: Exception):
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("Unhandled request error request_id=%s type=%s", request_id, type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error (ref: {request_id})."},
+        )
 
     @app.get("/api/health")
     def health():
@@ -355,8 +597,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     detail="Please wait 60s before forcing a live refresh for this ASIN.",
                 )
 
-        client_ip = request.client.host if request.client else "unknown"
+        if _is_production() and not app.state.uses_redis:
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed rate limiter is required in production.",
+            )
+
+        client_ip = _get_client_ip(request)
         app.state.rate_limiter.check(client_ip)
+        app.state.daily_cap.check_and_increment()
 
         if _is_vercel():
             try:
@@ -386,6 +635,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(_verify_app_token)])
     def get_job_status(job_id: str):
+        if not JOB_ID_RE.match(job_id):
+            raise HTTPException(status_code=422, detail="Invalid job ID.")
         job = app.state.jobs.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found.")
@@ -401,6 +652,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/jobs/{job_id}/events", dependencies=[Depends(_verify_app_token)])
     async def stream_job_events(job_id: str, request: Request):
+        if not JOB_ID_RE.match(job_id):
+            raise HTTPException(status_code=422, detail="Invalid job ID.")
         if not app.state.jobs.get_job(job_id):
             raise HTTPException(status_code=404, detail="Job not found.")
 
@@ -452,13 +705,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/products/{asin}", dependencies=[Depends(_verify_app_token)])
     def get_product_bundle(
         asin: str,
-        domain: str | None = FastAPIQuery(default=None),
+        domain: str | None = FastAPIQuery(default=None, max_length=10),
     ):
         try:
             valid_asin = validate_asin(asin)
             valid_domain = validate_domain(domain) if domain else None
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail="Invalid ASIN or domain.") from exc
 
         db = Database(db_path=app.state.db_path)
         product = db.get_product(valid_asin, domain=valid_domain)

@@ -58,13 +58,15 @@ flowchart LR
 
 ## Security, Cost & Reliability Guardrails
 
+See [docs/GUARDRAILS.md](docs/GUARDRAILS.md) for the complete verification matrix.
+
 | Threat / Failure Mode | Guardrail Enforced | Module |
 | :--- | :--- | :--- |
-| **Invalid ASIN, SSRF URLs, or bad payloads** | Regex validation (`^[A-Z0-9]{10}$`), official `amazon.<domain>` host allowlist for URL extraction, strict `DomainLiteral` enum, `extra="forbid"` Pydantic models. | `api.py`, `oxylabs_client.py` |
-| **API credit drain & request spam** | Hard caps (`max_competitors` `1..8`, `pages` `1..2`), sliding-window per-IP rate limiter (`5/min`, `25/hr`), max 3 concurrent jobs, in-flight job deduplication, `60s` live-refresh cooldown, and 6h TinyDB cache TTL. | `api.py`, `services.py` |
-| **Prompt injection & LLM hallucinations** | Control-char stripping, field truncation, `<scraped_data>` delimiter isolation, Pydantic bounds (`0 <= rating <= 5`, `price >= 0`), and ASIN/price grounding against real scraped records. | `llm.py` |
-| **Concurrent file corruption & memory leaks** | Shared per-path `threading.RLock()` + `TinyDB` registry; TTL eviction and bounded capacity (`100` jobs) on the in-memory job store. | `db.py`, `api.py` |
-| **Secret leakage & XSS** | Explicit CORS origins (no `*`), optional `APP_ACCESS_TOKEN` (`X-API-Key`), sanitized upstream HTTP error mapping (`401`/`402`/`404`/`429`), no `dangerouslySetInnerHTML`, `https://`-only external links, and React `ErrorBoundary` isolation. | `api.py`, `frontend/` |
+| **Invalid ASIN, SSRF URLs, or bad payloads** | `^[A-Z0-9]{10}$` validation, `https://`-only official `amazon.<domain>` allowlist (blocking IPs, `localhost`, userinfo, ports, lookalikes), strict `DomainLiteral` / `sort_by` / `category_id` / `job_id` validation, `extra="forbid"` Pydantic models, generic `422`. | `api.py`, `oxylabs_client.py`, `validators.js` |
+| **Access control, rate limits & credit caps** | `ENV=production` requires `APP_ACCESS_TOKEN` (`X-API-Key` via `secrets.compare_digest`, injected server-side by `frontend/api/[...path].js`) and Upstash Redis REST rate limiting (failing closed with `503`); per-IP `5/min`, `30/hr` (`429` + `Retry-After`); `DAILY_ANALYSIS_LIMIT` & `GEMINI_DAILY_LIMIT`; `4 KB` body limit (`413`); `60s` refresh cooldown + 6h cache TTL. | `api.py`, `llm.py`, `services.py`, `frontend/api/[...path].js` |
+| **Prompt injection & LLM hallucinations** | Strips control, zero-width, bidi, `<scraped_data>` tags, role markers (`system:`/`assistant:`), and injection phrases (logged without raw content); schema retry + safe fallback; `_ground_output` drops hallucinated ASINs and strips HTML/bad links. | `llm.py` |
+| **Database safety & concurrency** | Shared per-path `threading.RLock()` + `TinyDB` registry, `/tmp/data.json` on Vercel (`DB_PATH` configurable), corrupt/empty JSON recovery, record validation, and `MAX_DB_RECORDS` pruning. | `db.py` |
+| **Headers, error hygiene & XSS** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, frontend `Content-Security-Policy`, disabled `/docs`/`/redoc`/`/openapi.json` in production, secret-redacting log filter, generic `500` handler with `request_id`, and `ErrorBoundary`. | `api.py`, `frontend/vercel.json`, `frontend/` |
 
 ---
 
@@ -72,31 +74,39 @@ flowchart LR
 
 ```text
 compete_ai/
+├── app.py                               # Vercel serverless FastAPI entrypoint (adds src/ to sys.path)
+├── vercel.json                          # Backend Vercel function config (maxDuration: 300)
+├── .vercelignore                        # Excludes frontend/, tests/, .venv/, data.json, .env*
 ├── main.py                              # Lightweight Streamlit fallback UI
-├── pyproject.toml                       # Python 3.13+ dependencies & uv build config
+├── pyproject.toml                       # Python 3.13+ dependencies (streamlit in optional [ui])
 ├── .env.example                         # Environment variable template
+├── docs/
+│   └── GUARDRAILS.md                    # Guardrail verification matrix
 ├── tests/
-│   └── test_backend.py                  # Unit & guardrail tests (DB, Oxylabs, LLM, API)
+│   └── test_backend.py                  # Unit & guardrail tests (14 mocked tests)
 ├── src/compete_ai/
-│   ├── api.py                           # FastAPI REST + SSE server, rate limiter, job manager
+│   ├── api.py                           # FastAPI REST/SSE + Upstash/in-memory rate limits + security headers
 │   ├── services.py                      # Pipeline orchestration, cache TTL, market metrics
 │   ├── oxylabs_client.py                # Oxylabs Web API client (amazon/product & amazon/search)
 │   ├── llm.py                           # Gemini structured analysis + prompt/grounding guards
-│   └── db.py                            # Thread-safe TinyDB cache & history persistence
+│   └── db.py                            # Thread-safe TinyDB cache, recovery & pruning
 └── frontend/
+    ├── api/[...path].js                 # Vercel serverless proxy injecting X-API-Key server-side
+    ├── vercel.json                      # Frontend CSP, security headers & function timeout
     ├── package.json                     # React 19, Vite 6, Tailwind v4, Motion, Recharts, Lucide
     ├── vite.config.js                   # Dev server & /api proxy configuration
     └── src/
-        ├── App.jsx                      # Hero-to-dashboard morph & SSE orchestration
-        ├── api/client.js                # API & SSE/polling client
+        ├── App.jsx                      # Hero-to-dashboard morph, ScrollWalkthrough & SSE orchestration
+        ├── api/client.js                # API, SSE/polling & 401/422/429/503 error formatting
         ├── utils/validators.js          # Client ASIN/URL extraction, currency, Markdown/JSON export
         └── components/
             ├── CommandBar.jsx           # ASIN/URL bar, marketplace selector, sample chips
+            ├── ScrollWalkthrough.jsx    # Scroll-driven gliding 4-step product preview
             ├── TargetProductCard.jsx    # Spotlight target card with TiltedCard image frame
             ├── KpiBentoGrid.jsx         # Animated CountUp KPI Bento grid
             ├── MarketCharts.jsx         # Recharts Price vs. Rating scatter & price spread bar
-            ├── CompetitorSection.jsx    # Sortable Cards/Table view + competitor pivoting
-            ├── AiPlaybook.jsx           # Gemini summary, takeaways, recommendations, exports
+            ├── CompetitorSection.jsx    # Ranked Recommended / sortable Cards & Table view
+            ├── AiPlaybook.jsx           # Scannable 3-line Gemini summary, takeaways, exports
             ├── HistoryDrawer.jsx        # Cached TinyDB analyses drawer
             ├── ErrorBoundary.jsx        # Section-level UI resilience
             └── reactbits/               # Aurora, BlurText, ClickSpark, CountUp, GradientText,
@@ -129,11 +139,16 @@ GEMINI_API_KEY="your_google_gemini_api_key"
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Override Gemini model name |
-| `COMPETE_AI_DB_PATH` | `data.json` | Path to TinyDB storage file |
+| `ENV` | `development` | Set `production` on Vercel to enforce `APP_ACCESS_TOKEN`, Redis rate limiting, and disabled `/docs` |
+| `APP_ACCESS_TOKEN` | *(unset)* | Shared secret required in `X-API-Key` (injected server-side by `frontend/api/[...path].js`) |
 | `FRONTEND_ORIGIN` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated CORS allowlist |
-| `APP_ACCESS_TOKEN` | *(unset)* | Require `X-API-Key` header on API requests |
+| `DB_PATH` | `data.json` (`/tmp/data.json` on Vercel) | Path to TinyDB storage file |
+| `DAILY_ANALYSIS_LIMIT` | `100` | Global daily `/api/analyze` cap |
+| `GEMINI_DAILY_LIMIT` | `100` | Daily Gemini API call cap |
+| `UPSTASH_REDIS_REST_URL` | *(unset)* | Upstash Redis REST endpoint (required in `ENV=production`) |
+| `UPSTASH_REDIS_REST_TOKEN` | *(unset)* | Upstash Redis REST token (required in `ENV=production`) |
 | `RATE_LIMIT_PER_MIN` | `5` | Max live scrapes per IP per minute |
-| `RATE_LIMIT_PER_HOUR` | `25` | Max live scrapes per IP per hour |
+| `RATE_LIMIT_PER_HOUR` | `30` | Max live scrapes per IP per hour |
 | `VITE_API_TARGET` | `http://127.0.0.1:8000` | Target URL for Vite `/api` dev proxy |
 
 </details>
@@ -165,8 +180,9 @@ npm run dev
 
 Open **http://localhost:5173** in your browser (Swagger API docs: **http://localhost:8000/docs**).
 
-*(Optional) Run the Streamlit fallback UI instead:*
+*(Optional) Install Streamlit extra & run the fallback UI instead:*
 ```powershell
+uv sync --extra ui
 .venv\Scripts\streamlit.exe run main.py
 ```
 
@@ -182,6 +198,16 @@ Open **http://localhost:5173** in your browser (Swagger API docs: **http://local
 | `GET` | `/api/jobs/{job_id}/events` | Server-Sent Events (SSE) stream for live pipeline stage updates |
 | `GET` | `/api/products` | Lists recently analyzed target products from TinyDB |
 | `GET` | `/api/products/{asin}` | Returns cached target product, competitors, metrics, and AI analysis |
+
+---
+
+## Vercel Production Deployment
+
+Compete AI is deployed as two separate Vercel projects:
+- **Frontend (React + Vite + Server-Side Proxy):** https://frontend-eta-ecru-54.vercel.app
+- **Backend (FastAPI Serverless):** https://competeai-one.vercel.app
+
+On Vercel (`VERCEL=1`), `POST /api/analyze` runs `run_full_analysis` inline (returning `{"status": "cached", "result": ...}`) and TinyDB uses `/tmp/data.json`. See [docs/GUARDRAILS.md](docs/GUARDRAILS.md) for production environment variables and security controls.
 
 ---
 

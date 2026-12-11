@@ -12,6 +12,20 @@ function buildHeaders(extra = {}) {
 async function parseJsonOrThrow(response) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 401) {
+      throw new Error("Access denied (401). Missing or invalid access token.");
+    }
+    if (response.status === 422) {
+      throw new Error("Invalid input (422). Enter a valid 10-character ASIN or https:// Amazon URL.");
+    }
+    if (response.status === 429) {
+      const retryAfter = response.headers.get("Retry-After");
+      const waitNote = retryAfter ? ` Please wait ${retryAfter}s before trying again.` : " Please wait and try again.";
+      throw new Error(`Rate limit reached (429).${waitNote}`);
+    }
+    if (response.status === 503) {
+      throw new Error("Service temporarily unavailable or daily quota reached (503). Please try again later.");
+    }
     const detail = data?.detail || data?.message || `Request failed (${response.status})`;
     const message = Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : String(detail);
     throw new Error(message);
