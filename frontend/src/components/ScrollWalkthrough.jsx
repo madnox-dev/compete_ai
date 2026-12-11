@@ -24,9 +24,9 @@ const STEPS = [
   },
   {
     num: "04",
-    title: "Grounded Gemini Strategy Playbook",
+    title: "Competitive Strategy Summary",
     desc: "Turns raw marketplace data into a concise verdict badge, 3-line summary, and actionable recommendations.",
-    detail: "Verifies every ASIN against scraped listings to prevent hallucinations and unlocks 1-click Markdown/JSON export.",
+    detail: "Verifies every ASIN against scraped listings to prevent mismatches and unlocks 1-click Markdown/JSON export.",
   },
 ];
 
@@ -177,7 +177,7 @@ function PreviewStage({ activeIndex, onTrySample }) {
               { label: "Target Scrape", done: true },
               { label: "Competitor Search", done: true },
               { label: "Competitor Details", active: true },
-              { label: "Gemini Playbook", pending: true },
+              { label: "Strategy Summary", pending: true },
             ].map((s, idx) => (
               <div
                 key={s.label}
@@ -266,7 +266,7 @@ function PreviewStage({ activeIndex, onTrySample }) {
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium uppercase tracking-wider text-emerald-400">
-              Gemini Strategy Playbook
+              Positioning Summary
             </span>
             <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200">
               Value Leader
@@ -290,7 +290,7 @@ function PreviewStage({ activeIndex, onTrySample }) {
           </ul>
 
           <div className="flex items-center justify-between pt-1">
-            <span className="text-[11px] text-slate-400">Sample preview • Zero API credits used</span>
+            <span className="text-[11px] text-slate-400">Sample preview</span>
             <button
               type="button"
               data-cursor-target

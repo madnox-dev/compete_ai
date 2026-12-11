@@ -55,9 +55,8 @@ export default function CompeteLogo({
             </span>
           </span>
           {showTagline && (
-            <span className="mt-1 text-[9px] font-medium tracking-[0.22em] text-slate-400">
-              ANALYZE <span className="text-emerald-400">•</span> COMPARE{" "}
-              <span className="text-emerald-400">•</span> OUTPERFORM
+            <span className="mt-1 text-[9px] font-medium tracking-[0.2em] text-slate-400">
+              AMAZON MARKET INTELLIGENCE
             </span>
           )}
         </div>

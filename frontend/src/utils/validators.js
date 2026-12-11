@@ -1,6 +1,6 @@
 export const DOMAIN_OPTIONS = [
-  { value: "com", label: "amazon.com", flag: "US", currency: "$" },
   { value: "in", label: "amazon.in", flag: "IN", currency: "₹" },
+  { value: "com", label: "amazon.com", flag: "US", currency: "$" },
   { value: "ae", label: "amazon.ae", flag: "AE", currency: "AED " },
   { value: "co.uk", label: "amazon.co.uk", flag: "UK", currency: "£" },
   { value: "ca", label: "amazon.ca", flag: "CA", currency: "CA$" },

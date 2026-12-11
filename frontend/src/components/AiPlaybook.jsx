@@ -22,7 +22,7 @@ export default function AiPlaybook({ bundle }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Sparkles className="h-4 w-4 text-sky-400" />
-          <h3 className="text-base font-semibold text-white">Gemini Strategy Playbook</h3>
+          <h3 className="text-base font-semibold text-white">Market Strategy Summary</h3>
         </div>
 
         <div className="flex items-center gap-2">

@@ -1,4 +1,4 @@
-import { BarChart3, Clock, Cpu, Radar, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import { BarChart3, Clock, FileText, Radar, RefreshCw } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -20,7 +20,6 @@ import ScrollWalkthrough from "./components/ScrollWalkthrough";
 import Aurora from "./components/reactbits/Aurora";
 import ClickSpark from "./components/reactbits/ClickSpark";
 import GradientText from "./components/reactbits/GradientText";
-import ShinyText from "./components/reactbits/ShinyText";
 import SpotlightCard from "./components/reactbits/SpotlightCard";
 import Squares from "./components/reactbits/Squares";
 import Stepper from "./components/reactbits/Stepper";
@@ -31,21 +30,21 @@ import { extractAsinAndDomain } from "./utils/validators";
 const START_HIGHLIGHTS = [
   {
     icon: Radar,
-    title: "Live Amazon Extraction",
-    desc: "Scrapes target ASIN specs, buybox pricing, stock status, and top regional competitors via Oxylabs Web API.",
-    color: "rgba(56, 189, 248, 0.18)",
+    title: "Real-Time Listing Data",
+    desc: "Pulls product specs, buybox pricing, stock status, and regional rivals directly from Amazon.",
+    color: "rgba(56, 189, 248, 0.14)",
   },
   {
     icon: BarChart3,
-    title: "Price vs. Rating Quadrant",
-    desc: "Visualizes market spread, median benchmarks, and outlier positioning across competing listings.",
-    color: "rgba(16, 185, 129, 0.18)",
+    title: "Price & Rating Benchmarks",
+    desc: "Maps market spread, median pricing, and rating distribution across competing listings.",
+    color: "rgba(16, 185, 129, 0.14)",
   },
   {
-    icon: Sparkles,
-    title: "Grounded Gemini Playbook",
-    desc: "Generates structured positioning verdicts and actionable pricing recommendations anchored to scraped ASINs.",
-    color: "rgba(168, 85, 247, 0.18)",
+    icon: FileText,
+    title: "Competitive Positioning",
+    desc: "Summarizes price gaps, rating advantages, and concrete next steps anchored to real ASINs.",
+    color: "rgba(148, 163, 184, 0.14)",
   },
 ];
 
@@ -74,7 +73,7 @@ const HERO_ITEM_VARIANTS = {
 
 export default function App() {
   const [rawAsin, setRawAsin] = useState("");
-  const [domain, setDomain] = useState("com");
+  const [domain, setDomain] = useState("in");
   const [geo, setGeo] = useState("");
   const [maxCompetitors, setMaxCompetitors] = useState(5);
   const [forceRefresh, setForceRefresh] = useState(false);
@@ -268,7 +267,7 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      <header className="relative z-20 border-b border-white/10 bg-[#070B14]/70 backdrop-blur-md">
+      <header className="sticky top-0 z-30 bg-[#070B14]/35 backdrop-blur-xl supports-[backdrop-filter]:bg-[#070B14]/30">
         <div className="mx-auto flex h-14 w-full max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
           <button
             type="button"
@@ -277,12 +276,15 @@ export default function App() {
             className="flex items-center gap-3 text-left"
           >
             <CompeteLogo size={34} showWordmark />
-            <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px]">
-              <ShieldCheck className="h-3 w-3 text-emerald-400" />
-              <ShinyText
-                text={health ? "FastAPI + Gemini Ready" : "Connecting to API..."}
-                className="font-medium"
+            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-0.5 text-[11px] text-slate-300">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  health ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" : "bg-amber-400 animate-pulse"
+                }`}
               />
+              <span className="font-medium">
+                {health ? "Live • 11 Marketplaces" : "Connecting..."}
+              </span>
             </span>
           </button>
 
@@ -290,7 +292,7 @@ export default function App() {
             type="button"
             data-cursor-target
             onClick={() => setHistoryOpen(true)}
-            className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-400/40 hover:text-white"
+            className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 backdrop-blur-md transition hover:border-sky-400/40 hover:bg-white/[0.08] hover:text-white"
           >
             <Clock className="h-3.5 w-3.5 text-sky-400" />
             <span>History</span>
@@ -299,6 +301,10 @@ export default function App() {
             </span>
           </button>
         </div>
+        <div
+          aria-hidden="true"
+          className="h-px w-full bg-gradient-to-r from-transparent via-white/[0.12] to-transparent"
+        />
       </header>
 
       <main className="relative z-10 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
@@ -317,9 +323,9 @@ export default function App() {
                   variants={HERO_ITEM_VARIANTS}
                   className="mx-auto max-w-3xl space-y-3 text-center"
                 >
-                  <div className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-1 text-xs font-medium text-sky-300">
-                    <Cpu className="h-3.5 w-3.5" />
-                    ANALYZE • COMPARE • OUTPERFORM
+                  <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] font-medium tracking-wider text-slate-300 backdrop-blur-md">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                    MARKETPLACE INTELLIGENCE
                   </div>
 
                   <h1 className="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-6xl">
@@ -327,8 +333,8 @@ export default function App() {
                   </h1>
 
                   <p className="mx-auto max-w-2xl text-sm leading-relaxed text-slate-400 sm:text-base">
-                    Enter any Amazon ASIN or product URL to scrape live metrics, map competing
-                    listings, and generate a grounded strategic playbook.
+                    Paste any Amazon ASIN or product URL to benchmark pricing, compare competing
+                    listings, and spot positioning gaps.
                   </p>
                 </motion.div>
 
@@ -403,9 +409,9 @@ export default function App() {
             >
               <div className="space-y-6">
                 <div className="max-w-2xl space-y-2">
-                  <div className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-1 text-xs font-medium text-sky-300">
-                    <Cpu className="h-3.5 w-3.5" />
-                    ANALYZE • COMPARE • OUTPERFORM
+                  <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] font-medium tracking-wider text-slate-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                    MARKETPLACE INTELLIGENCE
                   </div>
                   <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
                     Amazon <GradientText>Competitor Intelligence</GradientText>
@@ -520,6 +526,15 @@ export default function App() {
           )}
         </AnimatePresence>
       </main>
+
+      <footer className="relative z-10 mt-12 border-t border-white/[0.06] py-6">
+        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 text-xs text-slate-500 sm:flex-row sm:px-6 lg:px-8">
+          <span>Compete AI — Amazon Pricing &amp; Competitor Benchmarks</span>
+          <span className="font-mono text-[11px] text-slate-600">
+            11 Regional Marketplaces
+          </span>
+        </div>
+      </footer>
 
       <HistoryDrawer
         open={historyOpen}
