@@ -93,6 +93,7 @@ export default function App() {
   const [bundle, setBundle] = useState(null);
 
   const unsubscribeRef = useRef(null);
+  const progressTimerRef = useRef(null);
   const isStartMode = !bundle && !isLoading && !apiError;
 
   const refreshHistory = useCallback(async () => {
@@ -109,6 +110,7 @@ export default function App() {
     refreshHistory();
     return () => {
       unsubscribeRef.current?.();
+      if (progressTimerRef.current) clearInterval(progressTimerRef.current);
     };
   }, [refreshHistory]);
 
@@ -129,12 +131,53 @@ export default function App() {
       }
 
       unsubscribeRef.current?.();
+      if (progressTimerRef.current) {
+        clearInterval(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
       setIsLoading(true);
       setProgressState({
         step: "scraping_product",
-        message: `Starting analysis for ${parsed.asin}...`,
-        progress: 0.05,
+        message: `Fetching target product details for ${parsed.asin}...`,
+        progress: 0.08,
       });
+
+      const startedAt = Date.now();
+      progressTimerRef.current = setInterval(() => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        if (elapsed < 3.5) {
+          setProgressState({
+            step: "scraping_product",
+            message: `Fetching target product details for ${parsed.asin}...`,
+            progress: Math.min(0.24, 0.08 + elapsed * 0.045),
+          });
+        } else if (elapsed < 9) {
+          setProgressState({
+            step: "searching_competitors",
+            message: `Searching Amazon.${effectiveDomain} for competing listings...`,
+            progress: Math.min(0.48, 0.26 + (elapsed - 3.5) * 0.04),
+          });
+        } else if (elapsed < 18) {
+          setProgressState({
+            step: "scraping_competitors",
+            message: "Extracting competitor pricing, ratings & buybox data...",
+            progress: Math.min(0.80, 0.50 + (elapsed - 9) * 0.033),
+          });
+        } else {
+          setProgressState({
+            step: "analyzing",
+            message: "Compiling market benchmarks & positioning summary...",
+            progress: Math.min(0.94, 0.82 + (elapsed - 18) * 0.008),
+          });
+        }
+      }, 450);
+
+      const stopProgressTimer = () => {
+        if (progressTimerRef.current) {
+          clearInterval(progressTimerRef.current);
+          progressTimerRef.current = null;
+        }
+      };
 
       try {
         const res = await startAnalysis({
@@ -144,6 +187,8 @@ export default function App() {
           max_competitors: maxCompetitors,
           force_refresh: refresh,
         });
+
+        stopProgressTimer();
 
         if (res.status === "cached" && res.result) {
           setBundle(res.result);
@@ -169,6 +214,7 @@ export default function App() {
           setIsLoading(false);
         }
       } catch (err) {
+        stopProgressTimer();
         setApiError(err?.message || "Failed to start analysis.");
         setIsLoading(false);
       }
@@ -234,6 +280,10 @@ export default function App() {
 
   const handleResetHome = () => {
     unsubscribeRef.current?.();
+    if (progressTimerRef.current) {
+      clearInterval(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
     setBundle(null);
     setApiError("");
     setValidationError("");

@@ -59,6 +59,17 @@
   animation: starBorderMove 6s ease-in-out infinite;
 }
 
+html.custom-cursor-active,
+html.custom-cursor-active * {
+  cursor: none !important;
+}
+
+html.custom-cursor-active input,
+html.custom-cursor-active textarea,
+html.custom-cursor-active select {
+  cursor: auto !important;
+}
+
 @keyframes gradientFlow {
   0% {
     background-position: 0% center;

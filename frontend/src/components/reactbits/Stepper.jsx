@@ -5,7 +5,7 @@ const STAGES = [
   { id: "scraping_product", label: "Target Scrape" },
   { id: "searching_competitors", label: "Competitor Search" },
   { id: "scraping_competitors", label: "Competitor Details" },
-  { id: "analyzing", label: "Gemini Playbook" },
+  { id: "analyzing", label: "Strategy Summary" },
 ];
 
 function getStageIndex(step) {

@@ -14,6 +14,7 @@ export default function TargetCursor({ enabled = true }) {
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!finePointer || reducedMotion) return undefined;
 
+    document.documentElement.classList.add("custom-cursor-active");
     let rafId = null;
     const mouse = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
     const current = { x: mouse.x, y: mouse.y, w: 28, h: 28 };
@@ -107,6 +108,7 @@ export default function TargetCursor({ enabled = true }) {
     rafId = requestAnimationFrame(tick);
 
     return () => {
+      document.documentElement.classList.remove("custom-cursor-active");
       if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener("mousemove", handleMove);
       document.removeEventListener("mouseleave", handleLeave);
@@ -129,8 +131,12 @@ export default function TargetCursor({ enabled = true }) {
       {/* Outer wrapper only handles translate3d positioning; inner span handles press scale */}
       <div ref={dotRef} className="fixed left-0 top-0 h-[6px] w-[6px]">
         <span
-          className={`block h-full w-full rounded-full transition-transform duration-100 ${
-            isPressed ? "scale-150 bg-emerald-300" : "scale-100 bg-sky-300"
+          className={`block h-full w-full rounded-full transition-all duration-100 ${
+            isPressed
+              ? "scale-150 bg-emerald-300 shadow-[0_0_12px_rgba(52,211,153,0.9)]"
+              : locked
+              ? "scale-110 bg-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.85)]"
+              : "scale-100 bg-sky-300 shadow-[0_0_10px_rgba(56,189,248,0.85)]"
           }`}
         />
       </div>
